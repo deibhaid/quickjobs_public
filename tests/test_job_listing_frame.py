@@ -230,6 +230,204 @@ class JobListingFrameTests(unittest.TestCase):
         self.assertIn("Kubernetes", html)
         self.assertNotIn("Expand description", html)
 
+    def test_linkedin_chrome_still_keeps_the_posting(self) -> None:
+        url = "https://www.linkedin.com/jobs/view/senior-vlsi-cad-software-engineer-at-nvidia-4395483222"
+        description = (
+            "Senior VLSI CAD Software Engineer NVIDIA Hillsboro, OR 3 weeks ago "
+            "Forgot password? Sign in. New to LinkedIn? Join now. "
+            "By clicking Continue to join or sign in, you agree to LinkedIn’s "
+            "User Agreement, Privacy Policy, and Cookie Policy. "
+            "NVIDIA has been transforming computer graphics and accelerated computing "
+            "for more than 25 years. The team builds VLSI CAD software used across "
+            "the chip design flow, including timing, physical design, and verification. "
+            "Show more Show less Seniority level Mid-Senior level"
+        )
+        original_guest = self.qj.linkedin_guest_listing_document
+        self.qj.linkedin_guest_listing_document = lambda _url: ""
+        self.qj._LISTING_SNAPSHOTS.pop(url, None)
+        try:
+            html = self.qj.render_job_description_block(
+                description, url, title="Senior VLSI CAD Software Engineer"
+            )
+        finally:
+            self.qj.linkedin_guest_listing_document = original_guest
+            self.qj._LISTING_SNAPSHOTS.pop(url, None)
+        self.assertIn("Show listing", html)
+        self.assertIn("transforming computer graphics", html)
+        self.assertNotIn("Forgot password", html)
+
+    def test_oed_harvest_warning_uses_the_stored_description(self) -> None:
+        url = (
+            "https://secure.emp.state.or.us/jobs/index.cfm?"
+            "location_content=jobdisplay.cfm&agency_menu=N&ord=4600260"
+            "&system=WIOE&type=N&lang=E"
+        )
+        wall = (
+            "<!DOCTYPE html><html><body>"
+            "Please advise your users to access our job listings directly from our site "
+            "as a jobseeker instead of attempting to harvest jobs and repost them. "
+            "This system is provided for authorized use only. Unauthorized activities "
+            "are prohibited and may include unauthorized framing of this website or the "
+            "use of automated tools such as robots, spiders, or similar devices."
+            "</body></html>"
+        )
+        description = (
+            "About the Role Our customer-facing engineering team is seeking a senior, "
+            "hands-on Infrastructure and DevOps Systems Engineer to design, deploy, "
+            "automate, integrate, secure, and troubleshoot large-scale Linux environments."
+        )
+        self.assertTrue(self.qj.listing_snapshot_is_bot_wall(wall))
+        original_capture = self.qj._capture_listing_snapshot
+        capture_calls: list[str] = []
+
+        def _capture(page_url: str) -> str:
+            capture_calls.append(page_url)
+            return wall
+
+        self.qj._capture_listing_snapshot = _capture
+        self.qj._LISTING_SNAPSHOTS.pop(url, None)
+        try:
+            html = self.qj.render_job_description_block(
+                description, url, title="Senior Infrastructure and DevOps Systems Engineer"
+            )
+            live = self.qj.listing_snapshot_html(url)
+            qi_live = self.qj.listing_snapshot_html(
+                "https://apply.careers.microsoft.com/careers/job/example",
+                {"type": "qualityinfo", "id": "qualityinfo"},
+            )
+        finally:
+            self.qj._capture_listing_snapshot = original_capture
+            self.qj._LISTING_SNAPSHOTS.pop(url, None)
+        self.assertEqual(live, "")
+        self.assertEqual(qi_live, "")
+        self.assertEqual(capture_calls, [])
+        self.assertIn("Show listing", html)
+        self.assertIn("Infrastructure and DevOps Systems Engineer", html)
+        self.assertNotIn("harvest jobs", html)
+        self.assertNotIn("unauthorized framing", html)
+
+    def test_spectrum_cookie_prompt_is_stripped_from_listing_copy(self) -> None:
+        html = (
+            '<!DOCTYPE html><html><body class="system-ialert-active">'
+            '<div id="system-ialert" class="system-ialert-css">'
+            '<div id="system-imessage" role="dialog" aria-modal="true">'
+            "<div>We use cookies and other tracking technologies.</div>"
+            "<div>"
+            '<button id="system-ialert-button">Accept</button>'
+            '<button id="system-ialert-reject-button">Decline</button>'
+            '<button id="system-ialert-manage-button">Manage Settings</button>'
+            "</div></div></div>"
+            "<h1>Senior Principal Client Partner (RapidScale)</h1>"
+            "<p>Full Time · Remote - USA</p>"
+            "</body></html>"
+        )
+        cleaned = self.qj.strip_listing_cookie_prompts(html)
+        self.assertNotIn("system-ialert", cleaned)
+        self.assertNotIn("system-imessage", cleaned)
+        self.assertNotIn("Accept", cleaned)
+        self.assertNotIn("system-ialert-active", cleaned)
+        self.assertIn("Senior Principal Client Partner (RapidScale)", cleaned)
+        block = self.qj.render_show_listing_block(
+            "https://jobs.spectrum.com/job/remote/example/4673/1",
+            snapshot_html=html,
+        )
+        self.assertIn("data-listing-snapshot", block)
+        self.assertNotIn("system-imessage", block)
+        self.assertIn("Senior Principal Client Partner (RapidScale)", block)
+
+    def test_hidden_linkedin_card_still_gets_a_listing(self) -> None:
+        qj = self.qj
+        url = "https://www.linkedin.com/jobs/view/senior-vlsi-cad-software-engineer-at-nvidia-4395483222"
+        description = (
+            "Senior VLSI CAD Software Engineer NVIDIA Hillsboro, OR 3 weeks ago "
+            "Forgot password? Sign in. New to LinkedIn? Join now. "
+            "By clicking Continue to join or sign in, you agree to LinkedIn’s "
+            "User Agreement, Privacy Policy, and Cookie Policy. "
+            "NVIDIA has been transforming computer graphics and accelerated computing "
+            "for more than 25 years. The team builds VLSI CAD software used across "
+            "the chip design flow, including timing, physical design, and verification."
+        )
+        job = qj.Job(
+            title="Senior VLSI CAD Software Engineer",
+            company_id="linkedin",
+            url=url,
+            job_id="4395483222",
+            description_text=description,
+            company_name="NVIDIA",
+            pipeline_status="pass",
+            loc="local",
+            match="stretch",
+        )
+        company = qj.CompanyResult(
+            id="linkedin",
+            name="LinkedIn",
+            label="LinkedIn",
+            section="aggregated",
+            jobs=[job],
+        )
+        lazy = qj.LazyBoardCollector({})
+        guest_calls: list[str] = []
+        original_guest = qj.linkedin_guest_listing_document
+
+        def _guest(page_url: str) -> str:
+            guest_calls.append(page_url)
+            return ""
+
+        qj.linkedin_guest_listing_document = _guest
+        qj._LISTING_SNAPSHOTS.pop(url, None)
+        try:
+            html = qj.render_job(job, "", {}, lazy, pool="pass", company=company)
+        finally:
+            qj.linkedin_guest_listing_document = original_guest
+            qj._LISTING_SNAPSHOTS.pop(url, None)
+        self.assertEqual(guest_calls, [])
+        self.assertIn("Show listing", html)
+        self.assertIn("transforming computer graphics", html)
+
+    def test_excluded_card_uses_the_stored_posting_without_a_live_copy(self) -> None:
+        qj = self.qj
+        url = "https://motionrecruitment.com/tech-jobs/site-reliability-engineer-44110"
+        description = (
+            "The engineer owns production systems, on-call response, and "
+            "deployment automation for the platform."
+        )
+        job = qj.Job(
+            title="Site Reliability Engineer",
+            company_id="motionrecruitment",
+            url=url,
+            job_id="44110",
+            description_text=description,
+            company_name="Motion Recruitment",
+            loc="excluded",
+            match="stretch",
+        )
+        company = qj.CompanyResult(
+            id="motionrecruitment",
+            name="Motion Recruitment",
+            label="Motion Recruitment (recruiter)",
+            section="aggregated",
+            jobs=[job],
+        )
+        lazy = qj.LazyBoardCollector({})
+        snapshot_calls: list[str] = []
+        original_snapshot = qj.listing_snapshot_html
+
+        def _snapshot(page_url: str, company_cfg=None) -> str:
+            snapshot_calls.append(page_url)
+            return "<html><body>live copy</body></html>"
+
+        qj.listing_snapshot_html = _snapshot
+        try:
+            hidden = qj.render_job(job, "", {}, lazy, pool="excluded", company=company)
+            shown = qj.render_job(job, "", {}, qj.LazyBoardCollector({}), pool="listings", company=company)
+        finally:
+            qj.listing_snapshot_html = original_snapshot
+        self.assertEqual(snapshot_calls, [url])
+        self.assertIn("Show listing", hidden)
+        self.assertIn("production systems", hidden)
+        self.assertNotIn("live copy", hidden)
+        self.assertIn("live copy", shown)
+
     def test_linkedin_fragment_keeps_the_title_and_posting(self) -> None:
         fragment = (
             '<h2 class="top-card-layout__title">Senior Site Reliability Engineer</h2>'
@@ -277,18 +475,34 @@ class JobListingFrameTests(unittest.TestCase):
         self.assertIn("Own the data platform", html)
 
     def test_replace_bot_wall_keeps_real_snapshot(self) -> None:
-        wall = self.qj.render_show_listing_block(
-            "",
-            apply_key="zoominfo-1",
-            snapshot_html=(
-                "<h1>Performing security verification</h1>"
-                "<p>verifies you are not a bot</p>"
-            ),
+        # Older boards may still embed a bot-check page; strip those on rebuild.
+        wall = (
+            '          <div class="job-description-wrap">\n'
+            '            <button type="button" class="job-description-toggle" '
+            'data-listing-snapshot="1" data-desc-key="zoominfo-1" '
+            'aria-expanded="false">Show listing</button>\n'
+            '            <div class="job-listing-frame is-collapsed">'
+            '<template class="job-listing-snapshot">'
+            "<h1>Performing security verification</h1>"
+            "<p>verifies you are not a bot</p>"
+            "</template></div>\n"
+            "          </div>"
         )
         real = self.qj.render_show_listing_block(
             "",
             apply_key="clickhouse-1",
             snapshot_html="<main>Senior Site Reliability</main>",
+        )
+        self.assertEqual(
+            self.qj.render_show_listing_block(
+                "",
+                apply_key="zoominfo-1",
+                snapshot_html=(
+                    "<h1>Performing security verification</h1>"
+                    "<p>verifies you are not a bot</p>"
+                ),
+            ),
+            "",
         )
         html, count = self.qj.replace_bot_wall_listing_blocks(wall + real)
         self.assertEqual(count, 1)
@@ -413,7 +627,12 @@ class JobListingFrameTests(unittest.TestCase):
         self.assertEqual(
             self.qj.workday_cxs_url(url),
             "https://crowdstrike.wd5.myworkdayjobs.com/wday/cxs/crowdstrike/"
-            "crowdstrikecareers/job/USA---Remote/"
+            "crowdstrikecareers/job/"
+            "Sr-Infrastructure-Engineer---Kubernetes--Remote-_R29056",
+        )
+        self.assertEqual(
+            self.qj.normalize_workday_job_url(url),
+            "https://crowdstrike.wd5.myworkdayjobs.com/en-US/crowdstrikecareers/job/"
             "Sr-Infrastructure-Engineer---Kubernetes--Remote-_R29056",
         )
         document = self.qj.workday_listing_document_from_posting(
@@ -441,6 +660,26 @@ class JobListingFrameTests(unittest.TestCase):
         self.assertIn("Show listing", html)
         self.assertIn("Sr. Platform Engineer - Kubernetes (Remote)", html)
         self.assertNotIn("Expand description", html)
+
+    def test_gm_workday_location_path_opens_the_posting(self) -> None:
+        broken = (
+            "https://generalmotors.wd5.myworkdayjobs.com/Careers_GM/job/"
+            "Work-From-Home---United-States/"
+            "Principle-Security-Software-Engineer--PKI-and-Secrets-Management_JR-202621081"
+        )
+        works = (
+            "https://generalmotors.wd5.myworkdayjobs.com/en-US/Careers_GM/job/"
+            "Principle-Security-Software-Engineer--PKI-and-Secrets-Management_JR-202621081"
+        )
+        self.assertEqual(self.qj.normalize_workday_job_url(broken), works)
+        self.assertEqual(self.qj.normalize_job_url(broken), works)
+        self.assertEqual(self.qj.normalize_workday_job_url(works), works)
+        self.assertEqual(
+            self.qj.workday_cxs_url(broken),
+            "https://generalmotors.wd5.myworkdayjobs.com/wday/cxs/generalmotors/"
+            "Careers_GM/job/"
+            "Principle-Security-Software-Engineer--PKI-and-Secrets-Management_JR-202621081",
+        )
 
     def test_workday_posting_miss_uses_saved_description(self) -> None:
         url = (

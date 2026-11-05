@@ -490,7 +490,7 @@ def _run_legend_and_filter_and_logic(cfg: dict) -> list[str]:
     else:
         print("  [ok] match OR: strong+good accepts good entries")
 
-    jobs_dir = Path(cfg.get("profile", {}).get("jobs_dir", "~/Downloads/jobs")).expanduser()
+    jobs_dir = Path(cfg.get("profile", {}).get("jobs_dir", "~/ws/jobs")).expanduser()
     board_path = jobs_dir / "job-search-quickjobs.html"
     if not board_path.is_file():
         print(f"  [skip] no board at {board_path}")

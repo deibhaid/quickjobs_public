@@ -263,12 +263,12 @@
   "sections": {
     "matching": {
       "id": "sec-strong",
-      "title": "Strong match — apply first"
+      "title": "Strong match \u2014 apply first"
     },
     "international": {
       "id": "sec-international",
-      "title": "International employers — remote from the US",
-      "intro": "Non-US-headquartered (or global-remote-first) employers that often hire platform/SRE staff while you stay near {home_zip}. Each posting must still allow <strong>US or Americas remote</strong>—verify payroll/EOR on the req."
+      "title": "International employers \u2014 remote from the US",
+      "intro": "Non-US-headquartered (or global-remote-first) employers that often hire platform/SRE staff while you stay near {home_zip}. Each posting must still allow <strong>US or Americas remote</strong>\u2014verify payroll/EOR on the req."
     },
     "aggregated": {
       "id": "sec-aggregated",
@@ -277,7 +277,7 @@
     },
     "local": {
       "id": "sec-local",
-      "title": "Within ~{local_radius_miles} miles of {home_zip} — on-site / light hybrid",
+      "title": "Within ~{local_radius_miles} miles of {home_zip} \u2014 on-site / light hybrid",
       "intro": "Commutable from {home_zip} (~175 mi to Seattle/Bellevue is <strong>out of scope</strong> for regular office days)."
     },
     "hubs": {

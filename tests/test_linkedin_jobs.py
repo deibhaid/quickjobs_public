@@ -882,6 +882,83 @@ class LinkedInJobsTests(unittest.TestCase):
         self.assertIn("Senior-Principal", html)
         self.assertEqual(html.count("<article"), 2)
 
+    def test_live_search_fetches_every_card_and_omits_empty_listings(self) -> None:
+        qj = self.qj
+        cfg = {"profile": {"salary_floor": 200_000}, "keywords_include_tier1": ["devops"]}
+        company = {
+            "id": "linkedin",
+            "name": "LinkedIn",
+            "type": "linkedin",
+            "linkedin_max_queries": 1,
+            "linkedin_pages_per_query": 1,
+            "linkedin_fetch_details": True,
+            "linkedin_max_details": 1,
+            "linkedin_search_sleep": 0,
+            "linkedin_detail_sleep": 0,
+            "linkedin_min_interval_hours": 0,
+            "cache_ttl_hours": 0,
+        }
+
+        def fake_fetch(url, **_kwargs):
+            if "jobPosting/999" in url:
+                return 200, ""
+            if "jobPosting/" in url:
+                return 200, "<div>Principal platform engineer posting body for Acme Cloud.</div>"
+            return 200, SAMPLE_CARD_HTML
+
+        with mock.patch.object(qj, "linkedin_fetch_html", side_effect=fake_fetch):
+            raw, note = qj.fetch_linkedin(company, cfg)
+        self.assertEqual(len(raw), 1)
+        self.assertIn("Acme Cloud", raw[0].description_text)
+        self.assertIn("omitted 1 card(s) with no listing", note)
+        self.assertIn("2 details", note)
+
+    def test_pull_missing_descriptions_fills_empty_linkedin_cards(self) -> None:
+        qj = self.qj
+        cfg = {"profile": {"salary_floor": 200_000}}
+        empty = qj.Job(
+            title="Sr Principal Software Development Engineer",
+            company_id="linkedin",
+            url="https://www.linkedin.com/jobs/view/sr-principal-at-formfactor-inc-4478122793",
+            job_id="4478122793",
+            salary="maybe",
+            salary_label="$190K–$280K · market est.",
+            description_text="",
+            company_name="FormFactor Inc.",
+        )
+        filled = qj.Job(
+            title="Already pulled",
+            company_id="linkedin",
+            url="https://www.linkedin.com/jobs/view/1111111",
+            job_id="1111111",
+            description_text="Existing listing text.",
+            company_name="Acme",
+        )
+        result = qj.CompanyResult(
+            id="linkedin",
+            name="LinkedIn",
+            label="LinkedIn",
+            section="aggregated",
+            jobs=[empty, filled],
+        )
+
+        def fake_detail(listing, **_kwargs):
+            self.assertEqual(listing["job_id"], "4478122793")
+            return (
+                "<div>Base salary $160,000 - $210,000. FormFactor software posting.</div>",
+                {"annual_min": 160000, "annual_max": 210000, "raw": "$160,000-$210,000"},
+                200,
+            )
+
+        with mock.patch.object(qj, "linkedin_fetch_listing_detail", side_effect=fake_detail):
+            updated = qj.linkedin_pull_missing_job_descriptions(
+                result, cfg, {"linkedin_detail_sleep": 0, "cache_ttl_hours": 0}
+            )
+        self.assertEqual(updated.jobs[1].description_text, "Existing listing text.")
+        self.assertIn("FormFactor software posting", updated.jobs[0].description_text)
+        self.assertNotIn("market est", (updated.jobs[0].salary_label or "").lower())
+        self.assertIn("pulled 1 listing", updated.search_note)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -201,7 +201,7 @@ from `sector=aviation` in base), `config/no-visa-sponsor-company-ids.json`.
 | `~/local/bin/quickjobs` | User CLI (`portable`, `sync`, `run`, `hubs`, …) |
 | `~/local/bin/quickjobs-server/` | Remote wrappers synced as `quickjobs-run`, etc. |
 | `$JOB_SEARCH_DIR` | Runtime sidecar (default under `~/.job_search/quickjobs/…`) |
-| `profile.jobs_dir` | HTML output (often `~/Downloads/jobs`) |
+| `profile.jobs_dir` | HTML output (often `~/ws/jobs`) |
 | `~/ws/scriptdir/output/quickjobs-portable.zip` | Portable zip output |
 | Remote host (remote) | Cron / `quickjobs-run` scrape + published HTML |
 

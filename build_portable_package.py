@@ -366,6 +366,51 @@ def write_no_visa_sponsor_company_ids_config(output_root: Path) -> None:
     )
 
 
+def write_portable_pwa_manifest(
+    path: Path,
+    *,
+    start_url: str = "job-search-quickjobs.html",
+) -> None:
+    """Seed PWA manifest next to portable icons (board publish may overwrite)."""
+    manifest = {
+        "name": "QuickJobs",
+        "short_name": "QuickJobs",
+        "description": "The job board",
+        "display": "standalone",
+        "start_url": start_url,
+        "scope": "./",
+        "background_color": "#dadada",
+        "theme_color": "#2a6fc9",
+        "icons": [
+            {
+                "src": "quickjobs-icon-512.png",
+                "sizes": "512x512",
+                "type": "image/png",
+                "purpose": "any",
+            },
+            {
+                "src": "quickjobs-icon-192.png",
+                "sizes": "192x192",
+                "type": "image/png",
+                "purpose": "any",
+            },
+            {
+                "src": "quickjobs-icon-maskable-512.png",
+                "sizes": "512x512",
+                "type": "image/png",
+                "purpose": "maskable",
+            },
+            {
+                "src": "quickjobs-icon-maskable-192.png",
+                "sizes": "192x192",
+                "type": "image/png",
+                "purpose": "maskable",
+            },
+        ],
+    }
+    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
 def write_package() -> Path:
     if OUTPUT_ROOT.exists():
         shutil.rmtree(OUTPUT_ROOT)
@@ -460,6 +505,11 @@ def write_package() -> Path:
         (OUTPUT_ROOT / "fetch_h1b_employer_index.py").write_text(fetch_h1b_text, encoding="utf-8")
     for name in extras:
         src = SCRIPT_DIR / "portable" / name
+        if name in ("manifest.json", "quickjobs.webmanifest") and not src.is_file():
+            # PWA manifests were required by the packager before templates landed
+            # under portable/. Write the same shape publish_board_pwa_assets uses.
+            write_portable_pwa_manifest(OUTPUT_ROOT / name)
+            continue
         if not src.is_file():
             raise RuntimeError(f"Missing portable template: {src}")
         shutil.copy2(src, OUTPUT_ROOT / name)

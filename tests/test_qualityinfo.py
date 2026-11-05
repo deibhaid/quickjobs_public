@@ -133,6 +133,47 @@ class QualityInfoScraperTests(unittest.TestCase):
         self.assertTrue(oed.skip_verify)
         self.assertFalse(oed.force_url_verify)
 
+    def test_hwol_occupation_bucket_uses_posting_title_and_employer(self) -> None:
+        qj = self.qj
+        cfg = {"profile": {"salary_min": 150000}}
+        indeed = qj.qualityinfo_opening_to_raw(
+            {
+                "ordID": "26b62c4d",
+                "source": "HWOL",
+                "jobTitle": "Lead DevOps Engineers",
+                "employer": "Microsoft",
+                "date": "2026-10-08T00:00:00Z",
+                "locationText": "Hillsboro",
+                "wageText": "",
+                "url": (
+                    "https://apply.careers.microsoft.com/careers/job/"
+                    "1970393557037667-senior-software-cad-devops-engineer"
+                ),
+                "summary": (
+                    "Senior Software CAD DevOps Engineer Microsoft - 4.2 "
+                    "Hillsboro, OR Job Details Full-time"
+                ),
+            },
+            cfg,
+        )
+        assert indeed is not None
+        self.assertEqual(indeed.title, "Senior Software CAD DevOps Engineer")
+        self.assertEqual(indeed.company_name, "Microsoft")
+
+        labeled = qj.qualityinfo_hwol_posting_title(
+            (
+                "Job Family: Software Req ID: 526149 Company: Siemens EDA "
+                "Job Title: 3D IC Solutions Engineer - Power, EMIR and Reliability "
+                "Job Location: Santa Clara, CA"
+            ),
+            "Siemens",
+            "Lead Reliability Engineers",
+        )
+        self.assertEqual(
+            labeled,
+            "3D IC Solutions Engineer - Power, EMIR and Reliability",
+        )
+
     def test_hwol_workday_force_verify_drops_dead_cxs(self) -> None:
         qj = self.qj
         dead = (

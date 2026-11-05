@@ -856,7 +856,7 @@ def merge_runtime_documents_for_sync(
     thousands of jobs NEW. Keep the newer scrape state; merge pipeline rows.
 
     ``also_pipeline_docs`` merges extra local sidecars (typically
-    ``~/Downloads/jobs/job-board-pipeline.json`` written by the board autosave)
+    ``~/ws/jobs/job-board-pipeline.json`` written by the board autosave)
     so Applied history is not dropped when ``~/.job_search/.../runtime.json``
     lags behind the Downloads mirror.
 
@@ -8255,7 +8255,7 @@ def url_is_live(url: str, *, force: bool = False) -> bool:
 WORKDAY_AGGREGATOR_JOB_URL_RE = re.compile(
     r"https://([a-z0-9.-]+)\.myworkdayjobs\.com/"
     r"(?:(?:en(?:-[a-z]{2})?|[a-z]{2}-[a-z]{2})/)?"
-    r"([^/]+)/job/([^/?#]+)",
+    r"([^/]+)/job/([^/?#]+(?:/[^/?#]+)*)",
     re.I,
 )
 
@@ -8269,8 +8269,9 @@ def workday_aggregator_url_is_live(url: str) -> bool | None:
     match = WORKDAY_AGGREGATOR_JOB_URL_RE.search(str(url or "").strip())
     if not match:
         return None
-    host, site, slug = match.group(1), match.group(2), match.group(3)
+    host, site, job_path = match.group(1), match.group(2), match.group(3)
     tenant = host.split(".")[0]
+    slug = str(job_path or "").rsplit("/", 1)[-1].strip()
     if not tenant or not site or not slug:
         return None
     path = f"/job/{slug}"
@@ -18501,15 +18502,47 @@ def qualityinfo_parse_wage(wage_text: str, cfg: dict[str, Any]) -> tuple[str, st
     return salary, label
 
 
+_QUALITYINFO_JOB_TITLE_RE = re.compile(
+    r"\bJob Title:\s*(.+?)(?:\s+Job (?:Location|Family|Type)\b|\s+Req(?:uest)? ID\b|$)",
+    re.I,
+)
+
+
+def qualityinfo_hwol_posting_title(summary: str, employer: str, job_title: str) -> str:
+    """Posting title from an HWOL summary.
+
+    Job Finder's ``jobTitle`` is often an occupation bucket ("Lead DevOps
+    Engineers") while the summary and apply URL are a different role.
+    """
+    text = html.unescape(html_to_plain(summary or "")).strip()
+    employer_name = html.unescape(str(employer or "")).strip()
+    labeled = _QUALITYINFO_JOB_TITLE_RE.search(text)
+    if labeled:
+        found = re.sub(r"\s+", " ", labeled.group(1)).strip(" -:")
+        if len(found) >= 8:
+            return found
+    if employer_name:
+        idx = text.lower().find(employer_name.lower())
+        if 0 < idx <= 160:
+            found = re.sub(r"\s+", " ", text[:idx]).strip(" -")
+            if 8 <= len(found) <= 140 and found.lower() != job_title.lower():
+                return found
+    return job_title
+
+
 def qualityinfo_opening_to_raw(
     row: dict[str, Any], cfg: dict[str, Any]
 ) -> RawPosting | None:
     title = html.unescape(str(row.get("jobTitle") or "").strip())
+    source = str(row.get("source") or "").strip().upper()
+    summary = str(row.get("summary") or "")
+    employer = html.unescape(str(row.get("employer") or "").strip())
+    if source == "HWOL":
+        title = qualityinfo_hwol_posting_title(summary, employer, title)
     if not title or not qualityinfo_title_acceptable(title):
         return None
     ord_id = str(row.get("ordID") or "").strip()
     url = str(row.get("url") or "").strip()
-    source = str(row.get("source") or "").strip().upper()
     if not url and source == "OED" and ord_id:
         url = qualityinfo_oed_job_url(ord_id)
     if not url:
@@ -18517,14 +18550,13 @@ def qualityinfo_opening_to_raw(
     location_name = qualityinfo_normalize_location(
         str(row.get("locationText") or "").strip()
     )
-    summary = str(row.get("summary") or "")
     occ_title = html.unescape(str(row.get("occTitle") or "").strip())
     wage_text = str(row.get("wageText") or "").strip()
     salary, salary_label = qualityinfo_parse_wage(wage_text, cfg)
     posted_ts = parse_iso_ts(str(row.get("date") or ""))
     # HWOL summaries often lead with employer on its own line.
-    company_name = ""
-    if source == "HWOL":
+    company_name = employer
+    if source == "HWOL" and not company_name:
         first_line = next(
             (ln.strip() for ln in summary.replace("\r\n", "\n").split("\n") if ln.strip()),
             "",
@@ -19518,7 +19550,6 @@ def fetch_linkedin(
     pages_per_query = max(1, int(company.get("linkedin_pages_per_query") or 1))
     page_size = 25
     fetch_details = bool(company.get("linkedin_fetch_details", True))
-    max_details = max(0, int(company.get("linkedin_max_details") or 40))
     detail_sleep = float(company.get("linkedin_detail_sleep") or 0.75)
     search_sleep = float(company.get("linkedin_search_sleep") or 1.5)
     retries_429 = max(0, int(company.get("linkedin_429_retries") or 2))
@@ -19638,18 +19669,17 @@ def fetch_linkedin(
     listings, li_deduped = linkedin_dedupe_listings_by_employer_title(listings)
     listings.sort(key=linkedin_detail_priority)
     details_fetched = 0
+    omitted_unpulled = 0
     raw: list[RawPosting] = []
     bundle_rows: list[dict[str, Any]] = []
+    # max_details limits cooldown backfill of a cached bundle. A live search
+    # publishes only cards whose guest posting was actually stored, so every
+    # card is fetched unless LinkedIn returns 429.
     for listing in listings:
         description_text = ""
         salary_parsed: dict[str, int | str | None] | None = None
         job_id = str(listing.get("job_id") or "").strip()
-        if (
-            fetch_details
-            and job_id
-            and details_fetched < max_details
-            and not state.rate_limited
-        ):
+        if fetch_details and job_id and not state.rate_limited:
             description_text, salary_parsed, dcode = linkedin_fetch_listing_detail(
                 listing,
                 cache_ttl_hours=cache_ttl,
@@ -19668,6 +19698,11 @@ def fetch_linkedin(
             description_text=description_text,
             salary_parsed=salary_parsed,
         )
+        if posting and fetch_details and job_id and not (posting.description_text or "").strip():
+            # No guest listing was stored. Publishing the card would show only
+            # a title-based market estimate.
+            omitted_unpulled += 1
+            continue
         if posting:
             raw.append(posting)
             bundle_rows.append(
@@ -19705,11 +19740,110 @@ def fetch_linkedin(
         note += f"; deduped {li_deduped} duplicate card(s)"
     if state.rate_limited:
         note += "; stopped after HTTP 429"
+    if omitted_unpulled:
+        note += f"; omitted {omitted_unpulled} card(s) with no listing"
     if errors and not raw:
         note = f"{note}; errors: {'; '.join(errors[:3])}"
     elif errors:
         note = f"{note}; {len(errors)} page error(s)"
     return raw, note
+
+
+def linkedin_numeric_job_id(job: Job) -> str:
+    """LinkedIn guest posting id from the stored job id or /jobs/view/ URL."""
+    jid = str(job.job_id or "").strip()
+    if jid.isdigit():
+        return jid
+    match = re.search(r"/jobs/view/(?:[^/?#]*-)?(\d{6,})(?:\b|/|\?)", str(job.url or ""))
+    return match.group(1) if match else ""
+
+
+def linkedin_pull_missing_job_descriptions(
+    result: CompanyResult,
+    cfg: dict[str, Any],
+    company: dict[str, Any] | None = None,
+) -> CompanyResult:
+    """Fetch guest postings for LinkedIn cards that were saved without a listing.
+
+    Search is a keyword window, and older cards are carried forward. A card with
+    no description was never pulled; the board then shows a title-based market
+    estimate.     Fill the listing (and posted pay, when the page has it) before
+    the board is built. On HTTP 429, pause and retry the cards still missing
+    a listing. Cards that still have no text after that stay for the next run.
+    """
+    if result.id != "linkedin":
+        return result
+    if not any(not (job.description_text or "").strip() for job in result.jobs):
+        return result
+    company = company or {}
+    cache_ttl = float(company.get("cache_ttl_hours") or 6)
+    detail_sleep = float(company.get("linkedin_detail_sleep") or 0.75)
+    retries_429 = max(0, int(company.get("linkedin_429_retries") or 2))
+    backoff_429 = float(company.get("linkedin_429_backoff_sec") or 5.0)
+    jobs = list(result.jobs)
+    filled = 0
+    for round_i in range(3):
+        state = LinkedInFetchState()
+        fetched = 0
+        kept = []
+        for job in jobs:
+            if (job.description_text or "").strip() or state.rate_limited:
+                kept.append(job)
+                continue
+            job_id = linkedin_numeric_job_id(job)
+            if not job_id:
+                kept.append(job)
+                continue
+            body, salary_parsed, dcode = linkedin_fetch_listing_detail(
+                {"job_id": job_id, "location": job.loc_label or ""},
+                cache_ttl_hours=cache_ttl,
+                state=state,
+                detail_sleep=detail_sleep,
+                retries_429=retries_429,
+                backoff_429_sec=backoff_429,
+                details_fetched=fetched,
+            )
+            fetched += 1
+            if dcode == 429:
+                kept.append(job)
+                continue
+            plain = html_to_plain(body or "")
+            if not plain:
+                kept.append(job)
+                continue
+            salary = job.salary
+            salary_label = job.salary_label
+            if salary_parsed and salary_parsed.get("annual_min") is not None:
+                low = int(salary_parsed.get("annual_min") or 0)
+                high = int(salary_parsed.get("annual_max") or low)
+                salary, salary_label = salary_range_status(
+                    "base", low, high, cfg, title=job.title
+                )
+            kept.append(
+                replace(
+                    job,
+                    description_text=plain,
+                    salary=salary,
+                    salary_label=salary_label,
+                )
+            )
+            filled += 1
+        jobs = kept
+        still_empty = any(not (job.description_text or "").strip() for job in jobs)
+        if not state.rate_limited or not still_empty or round_i >= 2:
+            break
+        time.sleep(max(15.0, backoff_429))
+    if not filled:
+        return result
+    note = (result.search_note or "").strip()
+    fill_note = f"pulled {filled} listing(s) that had no description"
+    search_note = f"{note} · {fill_note}" if note else fill_note
+    print(
+        f"linkedin_pull_missing_job_descriptions: filled {filled}",
+        file=sys.stderr,
+    )
+    sys.stderr.flush()
+    return replace(result, jobs=kept, search_note=search_note)
 
 
 def jibe_api_url(company: dict[str, Any]) -> str:
@@ -31371,6 +31505,8 @@ def normalize_job_url(url: str) -> str:
     cisco_key = cisco_canonical_apply_key(normalized)
     if cisco_key:
         return cisco_key
+    if "myworkdayjobs.com" in normalized.lower() and "/job/" in normalized.lower():
+        return normalize_workday_job_url(normalized)
     return normalized
 
 
@@ -32675,6 +32811,59 @@ def _snapshot_browser() -> Any:
     return _SNAPSHOT_BROWSER
 
 
+def _remove_html_element_by_id(html: str, element_id: str) -> str:
+    """Drop one element and its descendants when identified by id."""
+    text = str(html or "")
+    if not element_id or not text:
+        return text
+    match = re.search(
+        rf"<([a-zA-Z][\w:-]*)\b[^>]*\bid=(['\"]){re.escape(element_id)}\2[^>]*>",
+        text,
+        re.I,
+    )
+    if not match:
+        return text
+    tag = match.group(1)
+    start = match.start()
+    open_tag = match.group(0)
+    if open_tag.rstrip().endswith("/>"):
+        return text[:start] + text[match.end() :]
+    depth = 1
+    pos = match.end()
+    open_re = re.compile(rf"<{re.escape(tag)}\b[^>]*>", re.I)
+    close_re = re.compile(rf"</{re.escape(tag)}\s*>", re.I)
+    while depth > 0 and pos < len(text):
+        next_open = open_re.search(text, pos)
+        next_close = close_re.search(text, pos)
+        if not next_close:
+            return text
+        if next_open and next_open.start() < next_close.start():
+            open_html = next_open.group(0)
+            if not open_html.rstrip().endswith("/>"):
+                depth += 1
+            pos = next_open.end()
+            continue
+        depth -= 1
+        pos = next_close.end()
+        if depth == 0:
+            return text[:start] + text[pos:]
+    return text
+
+
+def strip_listing_cookie_prompts(html: str) -> str:
+    """Remove cookie consent overlays from a stored listing page copy.
+
+    Spectrum / TalentBrew leaves #system-ialert in the capture. Scripts are
+    stripped from the copy, so Accept / Decline no longer run and the dialog
+    blocks the posting.
+    """
+    text = _remove_html_element_by_id(html, "system-ialert")
+    text = _remove_html_element_by_id(text, "system-imessage")
+    text = _remove_html_element_by_id(text, "versionized-cookie-banner")
+    text = re.sub(r"\bsystem-ialert-active\b", "", text)
+    return text
+
+
 def _capture_listing_snapshot(url: str) -> str:
     """Drawn listing with scripts removed, so it can be shown from the board files."""
     page = None
@@ -32689,6 +32878,11 @@ def _capture_listing_snapshot(url: str) -> str:
         except Exception:
             pass
         page.wait_for_timeout(400)
+        try:
+            _dismiss_consent_banners(page)
+            page.wait_for_timeout(200)
+        except Exception:
+            pass
         html = str(page.evaluate(_LISTING_SNAPSHOT_JS) or "")
     except Exception:
         return ""
@@ -32702,6 +32896,7 @@ def _capture_listing_snapshot(url: str) -> str:
         return ""
     if listing_snapshot_is_loading_shell(html):
         return ""
+    html = strip_listing_cookie_prompts(html)
     return html.replace("</template", "<\\/template")
 
 
@@ -32714,6 +32909,11 @@ _BOT_WALL_MARKERS = (
     "cf-browser-verification",
     "checking your browser before accessing",
     "enable javascript and cookies to continue",
+    # Oregon Employment Department (QualityInfo OED) refuses automated copies.
+    "attempting to harvest jobs and repost them",
+    "unauthorized framing of this website",
+    "use of automated tools such as robots, spiders",
+    "this system is provided for authorized use only",
 )
 
 _BOT_WALL_BLOCK_TAIL = re.compile(
@@ -32816,6 +33016,26 @@ def _text_is_linkedin_chrome(text: str) -> bool:
     return any(marker in lower for marker in _LINKEDIN_CHROME_MARKERS)
 
 
+_LINKEDIN_PREAMBLE_END_RE = re.compile(r"cookie policy\s*\.\s*", re.I)
+_LINKEDIN_FOOTER_RE = re.compile(r"\bShow more Show less\b", re.I)
+
+
+def _linkedin_after_guest_preamble(plain: str) -> str:
+    """Posting text that follows LinkedIn's repeated sign-in block."""
+    matches = list(_LINKEDIN_PREAMBLE_END_RE.finditer(plain or ""))
+    for match in reversed(matches):
+        rest = plain[match.end() :].strip()
+        if "forgot password" in rest.lower():
+            continue
+        footer = _LINKEDIN_FOOTER_RE.search(rest)
+        if footer:
+            rest = rest[: footer.start()].strip()
+        rest = rest.strip(" ,")
+        if len(rest) >= 80:
+            return rest
+    return ""
+
+
 def linkedin_posting_html_from_blob(body: str) -> str:
     """Drop LinkedIn sign-in chrome from a flattened guest page and keep the posting."""
     plain = re.sub(r"<[^>]+>", " ", str(body or ""))
@@ -32825,7 +33045,10 @@ def linkedin_posting_html_from_blob(body: str) -> str:
     lower = plain.lower()
     starts = [lower.find(marker) for marker in _LINKEDIN_BODY_MARKERS if lower.find(marker) >= 0]
     if not starts:
-        return ""
+        rest = _linkedin_after_guest_preamble(plain)
+        if not rest:
+            return ""
+        return f"<p>{html.escape(rest)}</p>"
     kept = plain[min(starts) :].strip()
     chunks = [chunk.strip() for chunk in _LINKEDIN_SECTION_RE.split(kept) if chunk.strip()]
     if not chunks:
@@ -33136,23 +33359,59 @@ def linkedin_guest_listing_document(url: str) -> str:
 
 _WORKDAY_JOB_RE = re.compile(
     r"^https://(?P<tenant>[^.]+)\.(?P<shard>[^.]+)\.myworkdayjobs\.com/"
+    r"(?:(?P<locale>en(?:-[a-z]{2})?|[a-z]{2}-[a-z]{2})/)?"
     r"(?P<site>[^/]+)/job/(?P<job_path>.+?)/?(?:\?.*)?$",
     re.I,
 )
 
 
-def workday_cxs_url(url: str) -> str:
-    """Workday's public posting JSON for a myworkdayjobs job URL."""
+def parse_workday_job_url(url: str) -> dict[str, str] | None:
+    """Tenant, site, and posting slug for a myworkdayjobs.com job URL."""
     match = _WORKDAY_JOB_RE.match(str(url or "").strip())
     if not match:
-        return ""
-    tenant = match.group("tenant")
-    shard = match.group("shard")
-    site = match.group("site")
+        return None
     job_path = match.group("job_path").strip("/")
+    if not job_path:
+        return None
+    # Location-prefixed paths end with the posting slug Workday uses in CXS
+    # and in the SPA canonical link (…/job/{location}/{slug} → {slug}).
+    slug = job_path.rsplit("/", 1)[-1].strip()
+    site = match.group("site").strip()
+    if not slug or not site:
+        return None
+    return {
+        "tenant": match.group("tenant"),
+        "shard": match.group("shard"),
+        "locale": (match.group("locale") or "en-US"),
+        "site": site,
+        "job_path": job_path,
+        "slug": slug,
+    }
+
+
+def normalize_workday_job_url(url: str) -> str:
+    """Browser URL that opens the posting.
+
+    Location-prefixed Workday links often soft-land on the careers index in the
+    SPA. The canonical form is /en-US/{site}/job/{slug}.
+    """
+    parsed = parse_workday_job_url(url)
+    if not parsed:
+        return str(url or "").strip()
     return (
-        f"https://{tenant}.{shard}.myworkdayjobs.com/wday/cxs/"
-        f"{tenant}/{site}/job/{job_path}"
+        f"https://{parsed['tenant']}.{parsed['shard']}.myworkdayjobs.com/"
+        f"en-US/{parsed['site']}/job/{parsed['slug']}"
+    )
+
+
+def workday_cxs_url(url: str) -> str:
+    """Workday's public posting JSON for a myworkdayjobs job URL."""
+    parsed = parse_workday_job_url(url)
+    if not parsed:
+        return ""
+    return (
+        f"https://{parsed['tenant']}.{parsed['shard']}.myworkdayjobs.com/wday/cxs/"
+        f"{parsed['tenant']}/{parsed['site']}/job/{parsed['slug']}"
     )
 
 
@@ -33643,6 +33902,11 @@ def listing_snapshot_html(url: str, company: dict[str, Any] | None = None) -> st
     if _listing_frame_host_is(host, "myworkdaysite.com"):
         _LISTING_SNAPSHOTS[raw] = ""
         return ""
+    # QualityInfo / OED: the API already stores the posting text. Live OED pages
+    # return a harvest / framing warning to automated copies, so never capture them.
+    if "emp.state.or.us" in host or str((company or {}).get("type") or "").lower() == "qualityinfo":
+        _LISTING_SNAPSHOTS[raw] = ""
+        return ""
     if _listing_frame_host_is(host, "myworkdayjobs.com"):
         cached = _LISTING_SNAPSHOTS.get(raw)
         if cached is not None:
@@ -33724,8 +33988,14 @@ def render_show_listing_block(
     )
     key_attr = f' data-desc-key="{esc(apply_key)}"' if apply_key else ""
     if snapshot_html:
+        cleaned = strip_listing_cookie_prompts(snapshot_html)
+        if cleaned and listing_snapshot_is_bot_wall(cleaned):
+            cleaned = ""
+        if not cleaned:
+            # Bot-wall / empty copy: caller should use the stored description instead.
+            return ""
         url_attr = ' data-listing-snapshot="1"'
-        frame_body = f'<template class="job-listing-snapshot">{snapshot_html}</template>'
+        frame_body = f'<template class="job-listing-snapshot">{cleaned}</template>'
     else:
         url_attr = f' data-listing-url="{esc(listing_url)}"'
         frame_body = ""
@@ -33750,6 +34020,8 @@ def render_job_description_block(
     if resolved:
         return render_show_listing_block(resolved)
     snapshot = listing_snapshot_html(listing_url, company)
+    if snapshot and listing_snapshot_is_bot_wall(snapshot):
+        snapshot = ""
     if not snapshot:
         snapshot = saved_listing_snapshot(
             title,
@@ -33770,11 +34042,16 @@ def render_job_description_block_lazy(
     title: str = "",
     description_html: str = "",
     company: dict[str, Any] | None = None,
+    copy_live_listing: bool = True,
 ) -> str:
     resolved = frame_url or listing_frame_url_for_card(listing_url)
     if resolved:
         return render_show_listing_block(resolved, apply_key=apply_key)
-    snapshot = listing_snapshot_html(listing_url, company)
+    # Excluded and hidden cards already have the posting text. Copying each
+    # live page keeps every document until the process exits.
+    snapshot = listing_snapshot_html(listing_url, company) if copy_live_listing else ""
+    if snapshot and listing_snapshot_is_bot_wall(snapshot):
+        snapshot = ""
     if not snapshot and description_html:
         snapshot = saved_listing_snapshot(title, description_html, listing_url or apply_key)
     if snapshot:
@@ -34113,7 +34390,9 @@ def render_job(
         frame_url = listing_frame_url_for_job(
             link_url, co_cfg if isinstance(co_cfg, dict) else None
         )
-        desc_record = lazy.descriptions.get(apply_key)
+        desc_record = lazy.descriptions.get(apply_key) or lazy.descriptions_deferred.get(
+            apply_key
+        )
         desc_html = desc_record.get("h") if isinstance(desc_record, dict) else ""
         if frame_url or desc_html:
             description_block = (
@@ -34126,6 +34405,7 @@ def render_job(
                     title=job.title,
                     description_html=str(desc_html or ""),
                     company=co_cfg if isinstance(co_cfg, dict) else None,
+                    copy_live_listing=pool not in LazyBoardCollector._DEFERRED_POOLS,
                 )
             )
     else:
@@ -34756,7 +35036,7 @@ def ensure_edit_config_picker_symlinks(
     edit_root: Path | None = None,
     picker_dir: Path | None = None,
 ) -> list[Path]:
-    """Symlink Mac edit configs into ~/Downloads/jobs (board / pipeline folder).
+    """Symlink Mac edit configs into ~/ws/jobs (board / pipeline folder).
 
     Chrome cannot start a picker at an absolute path. Link-config uses startIn from
     the linked runtime/pipeline handle; on Mac that parent is usually jobs_dir.
@@ -37017,7 +37297,7 @@ def build_html(
 
     function editConfigFilePickerId() {{
       // Same Chrome id as runtime so the dialog remembers the runtime/pipeline folder
-      // (often ~/Downloads/jobs on Mac), not Documents.
+      // (often ~/ws/jobs on Mac), not Documents.
       const cfg = readPipelineConfig();
       return cfg.editConfigFilePickerId
         || cfg.runtimeFilePickerId
@@ -42383,7 +42663,7 @@ def build_html(
           frame.setAttribute('sandbox', 'allow-scripts allow-popups allow-popups-to-escape-sandbox');
           const snap = panel.querySelector('template.job-listing-snapshot');
           if (snap) {{
-            frame.srcdoc = snap.innerHTML + '<script>document.addEventListener("click",function(event){{var btn=event.target.closest("button");if(!btn)return;var label=((btn.innerText||btn.getAttribute("aria-label")||"")+"").replace(/\\s+/g," ").trim().toLowerCase();if(!/^(accept all|accept|reject all|reject|allow all|agree|i agree|got it)$/.test(label))return;var banner=document.getElementById("versionized-cookie-banner");if(!banner){{var node=btn.parentElement;while(node&&node!==document.documentElement){{var mark=typeof node.className==="string"?node.className:"";if(/cookie-banner|cookie-notice/i.test(mark)){{banner=node;break;}}node=node.parentElement;}}}}if(banner&&banner!==btn)banner.remove();}});' + '<' + '/script>';
+            frame.srcdoc = snap.innerHTML + '<script>document.addEventListener("click",function(event){{var btn=event.target.closest("button");if(!btn)return;var label=((btn.innerText||btn.getAttribute("aria-label")||"")+"").replace(/\\s+/g," ").trim().toLowerCase();if(!/^(accept all|accept|reject all|reject|decline|allow all|agree|i agree|got it)$/.test(label))return;var banner=document.getElementById("system-ialert")||document.getElementById("system-imessage")||document.getElementById("versionized-cookie-banner");if(!banner){{var node=btn.parentElement;while(node&&node!==document.documentElement){{var mark=typeof node.className==="string"?node.className:"";var role=(node.getAttribute&&node.getAttribute("role"))||"";if(/cookie-banner|cookie-notice|system-ialert|consent/i.test(mark)||role==="dialog"){{banner=node;break;}}node=node.parentElement;}}}}if(banner&&banner!==btn){{var root=(banner.id==="system-imessage"&&banner.parentElement&&banner.parentElement.id==="system-ialert")?banner.parentElement:banner;root.remove();}}}});' + '<' + '/script>';
           }} else if (btn.dataset.listingUrl) {{
             const sr = String(btn.dataset.listingUrl).match(/^https:\\/\\/jobs\\.smartrecruiters\\.com\\/([^/?#]+)\\/(\\d+)\\/?$/i);
             if (sr) {{
@@ -44405,6 +44685,18 @@ def _run_board_scrape_phase4_body(
                 "open jobs missing from scrape were kept",
                 flush=True,
             )
+
+    linkedin_company = next(
+        (c for c in company_list if str(c.get("id") or "") == "linkedin"),
+        None,
+    )
+    if linkedin_company is not None:
+        results = [
+            linkedin_pull_missing_job_descriptions(co, cfg, linkedin_company)
+            if co.id == "linkedin"
+            else co
+            for co in results
+        ]
 
     # Drop excluded employers from board results + next snapshot (scrape already skipped).
     if skip_company_ids:

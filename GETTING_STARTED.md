@@ -33,7 +33,7 @@ python quickjobs.py validate-static-config --dir .
 ```
 
 Edit `quickjobs.profile.json` for your name, ZIP, salary floor, and
-`jobs_dir` (HTML output directory). Defaults write under `~/Downloads/jobs`.
+`jobs_dir` (HTML output directory). Defaults write under `~/ws/jobs`.
 
 ## 3. First scrape (small)
 
