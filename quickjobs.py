@@ -6509,18 +6509,10 @@ def cmd_validate_static_config(argv: list[str]) -> int:
         for issue in issues:
             print(f"  - {issue}", file=sys.stderr)
         return 1
-    # Mac: keep picker-dir symlinks fresh so Link config opens beside runtime.
-    linked = ensure_edit_config_picker_symlinks(edit_root=Path(args.dir))
-    removed = remove_stale_edit_config_picker_symlinks(edit_root=Path(args.dir))
+    # Host/NAS boards use HTTPS + pipeline token. File-picker link-config (and
+    # jobs_dir config symlinks) are portable/file:// only — do not refresh here.
     if not args.quiet:
         print(f"Static config OK ({args.dir})")
-        if linked:
-            print(
-                f"Edit-config picker symlinks: {len(linked)} under "
-                f"{edit_config_picker_jobs_dir(Path(args.dir))}"
-            )
-        if removed:
-            print(f"Removed stale picker symlinks: {len(removed)} under {edit_config_picker_dir()}")
     return 0
 
 
@@ -8921,8 +8913,11 @@ def extract_state_limited_remote_allowed_states(*parts: str) -> frozenset[str] |
         return None
     if location_is_multi_country_us_eligible(blob):
         return None
-    if extract_linkedin_location_mode(blob) == "remote" and not re.search(
-        r"\bremote\s+in\s+.+?\s+only\b", blob, re.I
+    # #LI-Remote alone is not a nationwide grant when JD locks residence to a metro.
+    if (
+        extract_linkedin_location_mode(blob) == "remote"
+        and not re.search(r"\bremote\s+in\s+.+?\s+only\b", blob, re.I)
+        and not description_has_metro_restricted_remote(blob)
     ):
         return None
 
@@ -10233,6 +10228,18 @@ _COUNTRY_NAME_PARTS = frozenset(
 _LI_ONSITE_TAG_RE = re.compile(r"#LI-Onsite\b", re.I)
 _LI_HYBRID_TAG_RE = re.compile(r"#LI-Hybrid\b", re.I)
 _LI_REMOTE_TAG_RE = re.compile(r"#LI-Remote\b", re.I)
+# Oscar/Greenhouse hub remote: "#LI-Remote" plus "reside in: City, ST" is not US-wide.
+_REMOTE_RESIDE_IN_RE = re.compile(
+    r"(?:this\s+is\s+a\s+remote\s+position[^.!\n]{0,80})?"
+    r"open\s+to\s+candidates\s+who\s+reside\s+in\s*:?\s*"
+    r"(?P<place>[^\n.#]{2,100})",
+    re.I,
+)
+_REMOTE_RESIDE_IN_PLACE_STOP_RE = re.compile(
+    r"\s*(?:You\s+will\s+be|Future\s+models|Our\s+approach|#LI-|"
+    r"Pay\s+Transparency|Hi,\s+we|'re\s+hiring)\b",
+    re.I,
+)
 
 _US_COUNTRY_NAMES = frozenset(
     {
@@ -10456,6 +10463,38 @@ def extract_linkedin_location_mode(*parts: str) -> str | None:
     return None
 
 
+def extract_remote_reside_in_places(*parts: str) -> list[str]:
+    """City/metro places named by hub-restricted remote JD wording.
+
+    Example (Oscar Health): ``open to candidates who reside in: Boston, MA``.
+    That is not nationwide US remote even when ``#LI-Remote`` is present.
+    """
+    blob = "\n".join(str(part).strip() for part in parts if str(part).strip())
+    if not blob:
+        return []
+    places: list[str] = []
+    seen: set[str] = set()
+    for match in _REMOTE_RESIDE_IN_RE.finditer(blob):
+        place = " ".join((match.group("place") or "").split()).strip(" :,-")
+        stop = _REMOTE_RESIDE_IN_PLACE_STOP_RE.search(place)
+        if stop:
+            place = place[: stop.start()].strip(" :,-")
+        place = place.split(".")[0].strip(" :,-")
+        if len(place) < 3:
+            continue
+        key = place.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        places.append(place)
+    return places
+
+
+def description_has_metro_restricted_remote(*parts: str) -> bool:
+    """True when JD locks remote work to specific metro(s), not the whole US."""
+    return bool(extract_remote_reside_in_places(*parts))
+
+
 def classify_explicit_remote_over_site_anchor(
     location_name: str,
     employer_region: str,
@@ -10473,6 +10512,10 @@ def classify_explicit_remote_over_site_anchor(
     if li_mode != "remote" and not title_remote_us:
         return None
     if li_mode == "hybrid" and not title_remote_us:
+        return None
+    # Hub-restricted remote (reside in City, ST): keep the city site classification.
+    # Do not promote #LI-Remote + Boston/SF Greenhouse location to Remote US.
+    if description_has_metro_restricted_remote(title, location_name, description_text):
         return None
 
     for source in (title,):
@@ -30414,6 +30457,8 @@ def _job_jd_nationwide_remote_blocked(job: Job) -> bool:
             return True
     if extract_linkedin_location_mode(job.title, label, job.description_text) == "onsite":
         return True
+    if description_has_metro_restricted_remote(job.title, label, job.description_text):
+        return True
     return False
 
 
@@ -30425,6 +30470,11 @@ def job_is_nationwide_us_remote_unrestricted(
 ) -> bool:
     """True when any US resident could work remotely (no state or site lock)."""
     if job.loc_verify:
+        return False
+    # Oscar-style hub remote: reside in Boston/SF only — not Remote US nationwide.
+    if description_has_metro_restricted_remote(
+        job.title, job.loc_label, job.description_text
+    ):
         return False
     if _job_location_text_is_remote_nationwide(job):
         return True
@@ -31660,7 +31710,7 @@ def collect_applied_history_jobs(
     pipeline: dict[str, dict[str, str]],
     cfg: dict[str, Any],
 ) -> list[Job]:
-    """Permanent application log — every job with applied_at, including removed listings."""
+    """Applied section: current Applied/Screen rows (not Active, Rejected, or Pass)."""
     collected: list[Job] = []
     live: dict[str, tuple[CompanyResult, Job]] = {}
     for co in results:
@@ -31673,6 +31723,8 @@ def collect_applied_history_jobs(
         if not applied_at:
             continue
         status = str(entry.get("status") or "")
+        if status not in PIPELINE_APPLIED_STATUSES:
+            continue
         if key in live:
             co, job = live[key]
             apply_company_result_job_fields(co, job)
@@ -34219,6 +34271,20 @@ def lazy_board_sidecars_dir(out_path: Path) -> Path:
     return out_path.parent / LAZY_BOARD_SIDECAR_DIRNAME
 
 
+def is_portable_package() -> bool:
+    """True when running inside a portable package (QUICKJOBS_ROOT set)."""
+    return globals().get("QUICKJOBS_ROOT") is not None
+
+
+def board_supports_file_config_linking() -> bool:
+    """Link base/profile via Chrome file picker — portable/file:// only.
+
+    Host/NAS HTTPS boards save status with the pipeline token; they never use
+    jobs_dir config symlinks or showOpenFilePicker for configs.
+    """
+    return is_portable_package()
+
+
 def embed_lazy_board_in_html() -> bool:
     """Portable (QUICKJOBS_ROOT) embeds payloads so file:// still works.
 
@@ -34230,7 +34296,7 @@ def embed_lazy_board_in_html() -> bool:
         return False
     if raw in ("1", "true", "yes", "on"):
         return True
-    return globals().get("QUICKJOBS_ROOT") is not None
+    return is_portable_package()
 
 
 def _gzip_compresslevel() -> int:
@@ -34346,7 +34412,8 @@ def render_job(
     filter_attr = f' data-company-filter="{esc(filter_key)}"'
     emp = esc(job.employment or "full-time")
     apply_key = job_apply_key(job)
-    collapsed = pipeline_is_terminal(job.pipeline_status) and job.pipeline_status != "pass"
+    # Flat Applied row only for Applied/Screen (the Applied section membership).
+    collapsed = str(job.pipeline_status or "") in PIPELINE_APPLIED_STATUSES
     applied_cls = " job-applied" if collapsed else ""
     status = job.pipeline_status or ""
     options = ['<option value="">Active</option>']
@@ -34914,7 +34981,11 @@ def render_excluded_company_block(
     cfg: dict[str, Any],
     lazy: LazyBoardCollector,
 ) -> list[str]:
-    jobs = [j for j in sort_jobs(co.jobs) if not j.pipeline_applied_at]
+    jobs = [
+        j
+        for j in sort_jobs(co.jobs)
+        if str(j.pipeline_status or "") not in PIPELINE_APPLIED_STATUSES
+    ]
     if not jobs:
         return []
     pool = "pass" if co.subsection == "Hidden / not interested" else "excluded"
@@ -35036,12 +35107,10 @@ def ensure_edit_config_picker_symlinks(
     edit_root: Path | None = None,
     picker_dir: Path | None = None,
 ) -> list[Path]:
-    """Symlink Mac edit configs into ~/ws/jobs (board / pipeline folder).
+    """Symlink edit configs beside a portable/file:// board for the Chrome picker.
 
-    Chrome cannot start a picker at an absolute path. Link-config uses startIn from
-    the linked runtime/pipeline handle; on Mac that parent is usually jobs_dir.
-    Symlinks live only there (not under ~/.job_search) so originals stay in the
-    git tree and picker links stay in one place.
+    Unused for Host/NAS HTTPS (token save). Portable packages already ship configs
+    next to the HTML; call only when a file:// board needs picker startIn helpers.
     """
     root = Path(edit_root or edit_config_root_for_board()).expanduser()
     if not root.is_dir():
@@ -35370,26 +35439,37 @@ def render_search_parameters_panel(cfg: dict[str, Any]) -> str:
                 f"{_search_param_chip_list(auto_exclude)}</div>",
             ]
         )
-    lines.extend(
-        [
-            "        </section>",
-            '        <section class="search-params-block search-params-block-wide" id="search-config-files">',
-            '          <h3>Config files</h3>',
-            '          <p class="search-params-hint">Link base and profile JSON (Chrome/Edge). '
-            "Opens in your jobs folder (same place as the board / pipeline file) — pick "
-            "<code>quickjobs.base.json</code> or <code>quickjobs.profile.json</code> "
-            "(symlinks; writes go to the Mac edit paths below). Then "
-            "<code>quickjobs sync,run</code> for scrape changes.</p>",
-            '          <p class="search-params-hint">'
-            '<button type="button" class="search-keyword-link-config" '
-            'id="link-base-config-file" hidden>Link base config file</button> '
-            '<button type="button" class="search-keyword-link-config" '
-            'id="link-profile-config-file" hidden>Link profile config file</button> '
-            '<span id="config-file-save-status" class="search-keyword-save-status"></span>'
-            "</p>",
-            '          <ul class="search-params-paths">',
-        ]
+    lines.append("        </section>")
+    lines.append(
+        '        <section class="search-params-block search-params-block-wide" '
+        'id="search-config-files">'
     )
+    lines.append("          <h3>Config files</h3>")
+    if board_supports_file_config_linking():
+        # Portable / file:// only — configs live next to the board in the package.
+        lines.extend(
+            [
+                '          <p class="search-params-hint">Link base and profile JSON '
+                "(Chrome/Edge). Pick the copies next to this board in the portable "
+                "package folder. Saves write to those files.</p>",
+                '          <p class="search-params-hint">'
+                '<button type="button" class="search-keyword-link-config" '
+                'id="link-base-config-file" hidden>Link base config file</button> '
+                '<button type="button" class="search-keyword-link-config" '
+                'id="link-profile-config-file" hidden>Link profile config file</button> '
+                '<span id="config-file-save-status" class="search-keyword-save-status"></span>'
+                "</p>",
+            ]
+        )
+    else:
+        # Host/NAS: edit JSON in the git tree, then quickjobs sync (no file picker).
+        lines.append(
+            '          <p class="search-params-hint">Edit these files on the Mac, then '
+            "<code>quickjobs sync</code> (and <code>run</code> / <code>rebuild</code> as "
+            "needed). The HTTPS board saves job status with the pipeline token, not "
+            "linked local files.</p>"
+        )
+    lines.append('          <ul class="search-params-paths">')
     for label, path in resolve_config_display_paths():
         lines.append(
             f'            <li><span class="search-params-path-label">{esc(label)}</span> '
@@ -36481,6 +36561,10 @@ def build_html(
     }}
     .applied-section-expand-link:hover {{ opacity: 0.88; }}
     #applied-section-panel:not(.applied-section-expanded) > .job-applied-row.hidden-applied-limit {{
+      display: none !important;
+    }}
+    /* Preview note only while Applied is open (panel before the note in markup). */
+    #applied-section-panel.is-collapsed + .applied-section-limit-note {{
       display: none !important;
     }}
     .applied-mark {{ position: relative; flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; align-self: flex-start; gap: 0; font-size: 0.68rem; color: var(--muted); cursor: pointer; user-select: none; padding-top: 0.1rem; width: 100%; }}
@@ -38611,9 +38695,14 @@ def build_html(
       return null;
     }}
 
+    function statusBelongsInAppliedSection(status) {{
+      return status === 'applied' || status === 'screen';
+    }}
+
     function syncJobPipelineUi(job, status) {{
+      if (!job) return;
       job.dataset.pipeline = status || '';
-      job.classList.toggle('job-applied', isHiddenTerminal(status));
+      job.classList.toggle('job-applied', statusBelongsInAppliedSection(status));
     }}
 
     function restorePipelineFromStorage() {{
@@ -38690,6 +38779,22 @@ def build_html(
       return entry;
     }}
 
+    function placePipelineJobByKey(key, entry, status) {{
+      if (!key) return;
+      const st = status || entry?.status || '';
+      document.querySelectorAll('.job').forEach(job => {{
+        if (pipelineKeyForJob(job) !== key) return;
+        applyPipelineJobPlacement(job, entry, st);
+      }});
+    }}
+
+    async function ensureAppliedSectionMounted() {{
+      const panel = document.getElementById('applied-section-panel');
+      if (!panel || panel.dataset.lazySection !== 'applied') return;
+      if (panel.dataset.sectionLoaded === '1') return;
+      await mountLazySection(panel);
+    }}
+
     async function commitPipelineStatusChange(jobEl, status, sel) {{
       if (!jobEl) return;
       const key = pipelineKeyForJob(jobEl) || sel?.dataset?.applyKey;
@@ -38703,15 +38808,20 @@ def build_html(
       else delete store[key];
       writePipeline(store);
 
+      // Applied lazy HTML replace must not run after we move the card into the panel.
+      if (entry?.applied_at) await ensureAppliedSectionMounted();
+
       // Relocate/hide before async persist so the triggering card updates immediately.
       syncJobPipelineUi(jobEl, status);
       applyPipelineJobPlacement(jobEl, entry, status);
       applyHideApplied();
-      applyRoleFilter();
-      updateStats();
+      void applyRoleFilter();
+      void updateStats();
 
       if (location.protocol === 'https:') {{
         await persistNasPipelineRow(key, status, prev, meta);
+        // Re-place after the NAS merge in case a concurrent remount raced the first move.
+        placePipelineJobByKey(key, readPipeline()[key] || entry, status);
         return;
       }}
       await ensureRuntimeFileLinked();
@@ -39488,6 +39598,18 @@ def build_html(
 
     async function mountLazySection(panel) {{
       if (!panel || panel.dataset.sectionLoaded === '1') return;
+      if (panel._qjSectionMount) return panel._qjSectionMount;
+      const run = mountLazySectionNow(panel);
+      panel._qjSectionMount = run;
+      try {{
+        return await run;
+      }} finally {{
+        delete panel._qjSectionMount;
+      }}
+    }}
+
+    async function mountLazySectionNow(panel) {{
+      if (!panel || panel.dataset.sectionLoaded === '1') return;
       const key = panel.dataset.lazySection;
       if (!key) {{
         panel.dataset.sectionLoaded = '1';
@@ -39495,10 +39617,18 @@ def build_html(
       }}
       if (key === 'excluded') await ensureLazyBoardDeferred();
       else await loadLazyBoardPayload();
+      if (panel.dataset.sectionLoaded === '1') return;
       const html = (lazyBoardPayload?.sections || {{}})[key];
       if (!html) {{
         panel.dataset.sectionLoaded = '1';
         return;
+      }}
+      // Keep cards already moved into Applied (status change before lazy HTML landed).
+      const preserved = [];
+      if (key === 'applied') {{
+        panel.querySelectorAll(':scope > .job-applied-row, :scope > .job').forEach(node => {{
+          preserved.push(node);
+        }});
       }}
       panel.innerHTML = html;
       panel.dataset.sectionLoaded = '1';
@@ -39516,22 +39646,40 @@ def build_html(
         const entry = pipelineEntryForJob(job, readPipeline());
         if (entry) applyPipelineJobPlacement(job, entry, entry.status || '');
       }});
+      if (key === 'applied' && preserved.length) {{
+        const seen = new Set();
+        panel.querySelectorAll('.job').forEach(job => {{
+          const applyKey = pipelineKeyForJob(job);
+          if (applyKey) seen.add(applyKey);
+        }});
+        preserved.forEach(node => {{
+          const job = jobArticleEl(node) || node.querySelector?.('.job');
+          const applyKey = pipelineKeyForJob(job);
+          if (applyKey && seen.has(applyKey)) {{
+            node.remove();
+            return;
+          }}
+          if (applyKey) seen.add(applyKey);
+          panel.appendChild(node);
+        }});
+      }}
       applyFilterClassesToJobs(panel.querySelectorAll('.job'));
       observeLazyCompanyGroups(panel);
       mountEligibleLazyShells();
       markTruncatedLocBadges(panel);
       refreshMatchGroupVisibility();
       if (key === 'applied') {{
+        relocatePendingAppliedJobs();
         sortAppliedPanelByDate();
         applyAppliedSectionLimit();
       }}
       if (key === 'excluded') snapshotExcludedPanelOrder();
     }}
 
-    function mountExpandedLazySections() {{
-      document.querySelectorAll('[data-lazy-section][data-section-loaded="0"]').forEach(panel => {{
-        if (!panel.classList.contains('is-collapsed')) void mountLazySection(panel);
-      }});
+    async function mountExpandedLazySections() {{
+      const panels = [...document.querySelectorAll('[data-lazy-section][data-section-loaded="0"]')]
+        .filter(panel => !panel.classList.contains('is-collapsed'));
+      await Promise.all(panels.map(panel => mountLazySection(panel)));
     }}
 
     function initSectionCollapse(toggle, panel, key, defaultExpanded = true) {{
@@ -39544,6 +39692,11 @@ def build_html(
         const opening = panel.classList.contains('is-collapsed');
         setSectionCollapseExpanded(toggle, panel, opening);
         writeSectionCollapseKey(key, opening);
+        if (key === 'applied') {{
+          // Collapsing Applied restores the first-10 preview for the next open.
+          if (!opening) appliedSectionShowAll = false;
+          applyAppliedSectionLimit();
+        }}
         if (opening) void mountLazySection(panel);
       }});
     }}
@@ -39551,6 +39704,11 @@ def build_html(
     function appliedSectionContentRoot() {{
       return document.getElementById('applied-section-panel')
         || document.getElementById('sec-applied');
+    }}
+
+    function appliedSectionIsExpanded() {{
+      const panel = document.getElementById('applied-section-panel');
+      return Boolean(panel && !panel.classList.contains('is-collapsed'));
     }}
 
     const APPLIED_SECTION_PREVIEW_LIMIT = 10;
@@ -39627,7 +39785,13 @@ def build_html(
         if (!rows.includes(row)) row.classList.remove('hidden-applied-limit');
       }});
       const total = rows.length;
-      const showNote = total > APPLIED_SECTION_PREVIEW_LIMIT && !appliedSectionShowAll;
+      const sectionOpen = appliedSectionIsExpanded();
+      // Note only while Applied is expanded and still in the first-10 preview mode.
+      const showNote = (
+        sectionOpen
+        && total > APPLIED_SECTION_PREVIEW_LIMIT
+        && !appliedSectionShowAll
+      );
       if (note) note.hidden = !showNote;
       root.classList.toggle(
         'applied-section-expanded',
@@ -39910,6 +40074,21 @@ def build_html(
         }});
         group.remove();
       }});
+      // Normalize bare Applied/Screen cards into flat date rows.
+      [...root.querySelectorAll(':scope > .job')].forEach(job => {{
+        const entry = pipelineEntryForJob(job, readPipeline()) || {{
+          status: job.dataset.pipeline || '',
+          applied_at: job.dataset.pipelineAppliedAt || '',
+        }};
+        const st = entry.status || job.dataset.pipeline || '';
+        if (!statusBelongsInAppliedSection(st) || !entry.applied_at) return;
+        job.dataset.pipelineAppliedAt = entry.applied_at;
+        syncJobPipelineUi(job, st);
+        const row = ensureAppliedDateRow(job);
+        if (row && row.parentElement !== root) root.appendChild(row);
+        syncAppliedDateBadge(job, entry);
+        updateAppliedJobMeta(job, entry);
+      }});
       const rows = [...root.querySelectorAll(':scope > .job-applied-row')];
       rows.forEach(row => {{
         const job = row.querySelector('.job');
@@ -39924,6 +40103,11 @@ def build_html(
       if (!jobEl) return;
       const job = jobArticleEl(jobEl) || jobEl;
       job.querySelector('.job-title .job-applied-date')?.remove();
+      const st = entry?.status || job.dataset.pipeline || '';
+      if (entry?.applied_at && statusBelongsInAppliedSection(st)) {{
+        job.dataset.pipelineAppliedAt = entry.applied_at;
+        job.classList.add('job-applied');
+      }}
       if (!job.classList.contains('job-applied')) {{
         unwrapAppliedDateRow(job);
         return;
@@ -39971,21 +40155,35 @@ def build_html(
       syncAppliedDateBadge(jobEl, entry);
     }}
 
+    function relocatePendingAppliedJobs() {{
+      const store = readPipeline();
+      document.querySelectorAll('#job-listings .job, #excluded-panel .job').forEach(job => {{
+        if (isInAppliedSection(job)) return;
+        const entry = pipelineEntryForJob(job, store);
+        if (!entry?.applied_at) return;
+        if (!statusBelongsInAppliedSection(entry.status || '')) return;
+        applyPipelineJobPlacement(job, entry, entry.status || '');
+      }});
+    }}
+
     function relocateAppliedJob(jobEl, entry) {{
       if (!jobEl || !entry?.applied_at) return;
-      if (isInAppliedSection(jobEl)) {{
-        updateAppliedJobMeta(jobEl, entry);
-        syncJobPipelineUi(jobEl, entry.status || '');
+      if (!statusBelongsInAppliedSection(entry.status || '')) return;
+      const job = jobArticleEl(jobEl) || jobEl;
+      job.dataset.pipelineAppliedAt = entry.applied_at;
+      // Class must land before date-row wrap so syncAppliedDateBadge does not unwrap.
+      syncJobPipelineUi(job, entry.status || '');
+      if (isInAppliedSection(job)) {{
+        updateAppliedJobMeta(job, entry);
         sortAppliedPanelByDate();
         return;
       }}
-      const root = ensureAppliedCompanyGroup(jobEl);
+      const root = ensureAppliedCompanyGroup(job);
       if (!root) return;
-      const row = ensureAppliedDateRow(jobEl);
+      const row = ensureAppliedDateRow(job);
       root.appendChild(row);
-      jobEl.classList.remove('hidden-applied', 'hidden-pass');
-      updateAppliedJobMeta(jobEl, entry);
-      syncJobPipelineUi(jobEl, entry.status || '');
+      job.classList.remove('hidden-applied', 'hidden-pass');
+      updateAppliedJobMeta(job, entry);
       sortAppliedPanelByDate();
       refreshMatchGroupVisibility();
       refreshSectionVisibility();
@@ -40004,6 +40202,7 @@ def build_html(
       if (mainGroup) mainGroup.appendChild(job);
       else job.remove();
       delete job.dataset.originalMeta;
+      delete job.dataset.pipelineAppliedAt;
       syncJobPipelineUi(job, status);
       refreshMatchGroupVisibility();
       refreshSectionVisibility();
@@ -40023,6 +40222,7 @@ def build_html(
       }}
 
       if (st === 'pass') {{
+        if (isInAppliedSection(jobEl)) restoreJobFromApplied(jobEl, 'pass');
         syncJobPipelineUi(jobEl, 'pass');
         relocatePassJob(jobEl);
         const moved = jobArticleEl(jobEl) || jobEl;
@@ -40030,20 +40230,39 @@ def build_html(
         return;
       }}
 
-      if (jobEl.closest('[data-pass-group="true"]')) {{
-        restoreJobFromExcluded(jobEl);
+      // Rejected / ghosted: leave Applied and hide from active listings.
+      if (st === 'rejected' || st === 'ghosted') {{
+        if (isInAppliedSection(jobEl)) restoreJobFromApplied(jobEl, st);
+        else if (jobEl.closest('[data-pass-group="true"]')) restoreJobFromExcluded(jobEl);
+        const job = jobArticleEl(jobEl) || jobEl;
+        syncJobPipelineUi(job, st);
+        job.classList.add('hidden-applied');
+        job.classList.remove('hidden-pass');
+        refreshMatchGroupVisibility();
+        refreshSectionVisibility();
+        return;
       }}
 
-      if (appliedLog) {{
-        relocateAppliedJob(jobEl, entry);
+      // Applied section is Applied/Screen only (not Active with a prior applied_at).
+      if (statusBelongsInAppliedSection(st) && appliedLog) {{
+        if (jobEl.closest('[data-pass-group="true"]')) restoreJobFromExcluded(jobEl);
+        const job = jobArticleEl(jobEl) || jobEl;
+        job.classList.remove('hidden-applied', 'hidden-pass');
+        relocateAppliedJob(job, entry);
         return;
+      }}
+
+      if (jobEl.closest('[data-pass-group="true"]')) {{
+        restoreJobFromExcluded(jobEl);
       }}
 
       unwrapAppliedDateRow(jobEl);
       if (isInAppliedSection(jobEl)) {{
         restoreJobFromApplied(jobEl, st);
       }}
-      syncJobPipelineUi(jobEl, st);
+      const job = jobArticleEl(jobEl) || jobEl;
+      job.classList.remove('hidden-applied', 'hidden-pass');
+      syncJobPipelineUi(job, st);
     }}
 
     function relocateAllPipelineJobs() {{
@@ -40239,7 +40458,8 @@ def build_html(
       document.querySelectorAll('.job').forEach(job => {{
         if (isInAppliedSection(job) || job.closest('#excluded-panel')) return;
         const st = jobPipelineStatus(job);
-        job.classList.remove('hidden-applied');
+        // Rejected/ghosted stay filtered out of active listings; pass uses Hidden panel path.
+        job.classList.toggle('hidden-applied', st === 'rejected' || st === 'ghosted');
         job.classList.toggle('hidden-pass', st === 'pass');
       }});
     }}
@@ -42798,7 +43018,7 @@ def build_html(
         else renderTextFilterChips();
         await refreshPipelineSaveMode();
       }}
-      mountExpandedLazySections();
+      await mountExpandedLazySections();
       relocateAllPipelineJobs();
       observeLazyCompanyGroups(document.getElementById('job-listings-body'));
       observeLazyCompanyGroups(document.getElementById('applied-section-panel'));
@@ -42807,7 +43027,7 @@ def build_html(
       applyHideApplied();
       applyCompanyFilter();
       markTruncatedLocBadges(document);
-      applyRoleFilter();
+      void applyRoleFilter();
     }}
 
     void (async () => {{

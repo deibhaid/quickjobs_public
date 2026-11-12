@@ -79,6 +79,30 @@ class TestAppliedFlatLayout(unittest.TestCase):
         self.assertIn(".job-applied-row, .job.job-applied", src)
         self.assertIn(".job.job-applied .badge-col-loc {{ display: none !important; }}", src)
 
+    def test_applied_status_move_awaits_lazy_mount(self) -> None:
+        """Marking Applied must not lose the card to a lazy-section innerHTML race."""
+        src = (REPO_ROOT / "quickjobs.py").read_text(encoding="utf-8")
+        commit = src.split("async function commitPipelineStatusChange(", 1)[1].split(
+            "function wirePipelineStatusSelects(", 1
+        )[0]
+        self.assertIn("await ensureAppliedSectionMounted()", commit)
+        self.assertIn("placePipelineJobByKey(", commit)
+        self.assertIn("function relocatePendingAppliedJobs()", src)
+        self.assertIn("await mountExpandedLazySections()", src)
+        mount_now = src.split("async function mountLazySectionNow(", 1)[1].split(
+            "async function mountExpandedLazySections(", 1
+        )[0]
+        self.assertIn("const preserved = [];", mount_now)
+        self.assertIn("relocatePendingAppliedJobs()", mount_now)
+        relocate = src.split("function relocateAppliedJob(", 1)[1].split(
+            "function restoreJobFromApplied(", 1
+        )[0]
+        # Class before date-row wrap so syncAppliedDateBadge does not unwrap.
+        sync_i = relocate.find("syncJobPipelineUi(job, entry.status || '')")
+        wrap_i = relocate.find("ensureAppliedDateRow(job)")
+        self.assertGreater(sync_i, 0)
+        self.assertGreater(wrap_i, sync_i)
+
     def test_applied_section_preview_limit(self) -> None:
         src = (REPO_ROOT / "quickjobs.py").read_text(encoding="utf-8")
         for needle in (
@@ -89,6 +113,9 @@ class TestAppliedFlatLayout(unittest.TestCase):
             "applied-section-expand-link",
             "hidden-applied-limit",
             "panel.insertAdjacentElement('afterend', note)",
+            "function appliedSectionIsExpanded()",
+            "appliedSectionShowAll = false",
+            "#applied-section-panel.is-collapsed + .applied-section-limit-note",
         ):
             self.assertIn(needle, src)
         # Static markup: panel before limit note (message under the preview rows).
@@ -100,6 +127,17 @@ class TestAppliedFlatLayout(unittest.TestCase):
         note_i = src.find(static_note)
         self.assertGreater(panel_i, 0)
         self.assertGreater(note_i, panel_i)
+        # Collapse Applied restores first-10; note only while section is open.
+        collapse = src.split("function initSectionCollapse(", 1)[1].split(
+            "function appliedSectionContentRoot(", 1
+        )[0]
+        self.assertIn("key === 'applied'", collapse)
+        self.assertIn("appliedSectionShowAll = false", collapse)
+        limit = src.split("function applyAppliedSectionLimit()", 1)[1].split(
+            "function closeFooterAccordionPanels(", 1
+        )[0]
+        self.assertIn("appliedSectionIsExpanded()", limit)
+        self.assertIn("sectionOpen", limit)
 
     def test_applied_cards_omit_location_badge(self) -> None:
         mod = self.qj
@@ -126,6 +164,79 @@ class TestAppliedFlatLayout(unittest.TestCase):
         self.assertIn("job-applied", html)
         self.assertNotIn("badge-loc", html)
         self.assertIn('<div class="badge-cell badge-col-loc"></div>', html)
+
+    def test_applied_section_is_applied_and_screen_only(self) -> None:
+        """Active returns to main listings; Rejected is omitted from Applied."""
+        mod = self.qj
+        cfg = {"companies": [], "profile": {"home_zip": "00000"}}
+        live = mod.Job(
+            title="Still Open",
+            company_id="acme",
+            company_name="Acme",
+            url="https://example.com/active",
+            loc="remote",
+            pipeline_status="",
+            pipeline_applied_at="2026-08-02",
+        )
+        applied = mod.Job(
+            title="Applied Role",
+            company_id="acme",
+            company_name="Acme",
+            url="https://example.com/applied",
+            loc="remote",
+            pipeline_status="applied",
+            pipeline_applied_at="2026-08-03",
+        )
+        rejected = mod.Job(
+            title="Rejected Role",
+            company_id="acme",
+            company_name="Acme",
+            url="https://example.com/rejected",
+            loc="remote",
+            pipeline_status="rejected",
+            pipeline_applied_at="2026-08-01",
+        )
+        co = mod.CompanyResult(
+            id="acme",
+            name="Acme",
+            label="Acme",
+            section="matching",
+            jobs=[live, applied, rejected],
+        )
+        pipeline = {
+            "https://example.com/active": {
+                "status": "",
+                "applied_at": "2026-08-02",
+            },
+            "https://example.com/applied": {
+                "status": "applied",
+                "applied_at": "2026-08-03",
+            },
+            "https://example.com/rejected": {
+                "status": "rejected",
+                "applied_at": "2026-08-01",
+            },
+        }
+        collected = mod.collect_applied_history_jobs([co], pipeline, cfg)
+        titles = [j.title for j in collected]
+        self.assertEqual(titles, ["Applied Role"])
+        self.assertTrue(mod.job_is_active_in_sections(live))
+        self.assertFalse(mod.job_is_active_in_sections(applied))
+        self.assertFalse(mod.job_is_active_in_sections(rejected))
+
+        # Active + applied_at is a normal card, not an Applied flat row.
+        active_html = mod.render_job(
+            live, "≤50 mi from 00000", cfg, lazy=None, pool="matching", company=co
+        )
+        self.assertNotIn("job-applied-row", active_html)
+
+        src = (REPO_ROOT / "quickjobs.py").read_text(encoding="utf-8")
+        self.assertIn("function statusBelongsInAppliedSection(status)", src)
+        place = src.split("function applyPipelineJobPlacement(", 1)[1].split(
+            "function relocateAllPipelineJobs(", 1
+        )[0]
+        self.assertIn("statusBelongsInAppliedSection(st)", place)
+        self.assertIn("st === 'rejected' || st === 'ghosted'", place)
 
 
 if __name__ == "__main__":

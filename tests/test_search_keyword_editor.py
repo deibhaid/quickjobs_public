@@ -62,14 +62,31 @@ class SearchKeywordEditorTests(unittest.TestCase):
         qj = self.qj
         cfg = json.loads((REPO_ROOT / "quickjobs.base.json").read_text(encoding="utf-8"))
         cfg.setdefault("profile", {"name": "Test", "home_zip": "00000", "resident_status": "citizen"})
+        # Host/NAS: no Chrome file-picker link buttons (pipeline token instead).
+        if hasattr(qj, "QUICKJOBS_ROOT"):
+            delattr(qj, "QUICKJOBS_ROOT")
         panel = qj.render_search_parameters_panel(cfg)
         for key in qj.SEARCH_KEYWORD_LIST_KEYS:
             self.assertIn(f'data-search-keyword-list="{key}"', panel)
         self.assertIn("search_keywords_extra", panel)
-        self.assertIn("link-base-config-file", panel)
-        self.assertIn("link-profile-config-file", panel)
+        self.assertNotIn("link-base-config-file", panel)
+        self.assertNotIn("link-profile-config-file", panel)
+        self.assertIn("pipeline token", panel)
         self.assertIn("initSearchKeywordEditors", self.src)
         self.assertIn("initProfileEditors", self.src)
+
+    def test_search_params_panel_portable_keeps_link_buttons(self) -> None:
+        qj = self.qj
+        cfg = json.loads((REPO_ROOT / "quickjobs.base.json").read_text(encoding="utf-8"))
+        cfg.setdefault("profile", {"name": "Test", "home_zip": "00000", "resident_status": "citizen"})
+        qj.QUICKJOBS_ROOT = Path("/tmp/quickjobs-portable-test")
+        try:
+            panel = qj.render_search_parameters_panel(cfg)
+        finally:
+            delattr(qj, "QUICKJOBS_ROOT")
+        self.assertIn("link-base-config-file", panel)
+        self.assertIn("link-profile-config-file", panel)
+        self.assertIn("portable package", panel)
 
 
 if __name__ == "__main__":
