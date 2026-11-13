@@ -255,6 +255,9 @@ class JobListingFrameTests(unittest.TestCase):
         self.assertIn("Show listing", html)
         self.assertIn("transforming computer graphics", html)
         self.assertNotIn("Forgot password", html)
+        self.assertNotIn("Show more", html)
+        self.assertNotIn("Seniority level", html)
+        self.assertNotIn("Mid-Senior level", html)
 
     def test_oed_harvest_warning_uses_the_stored_description(self) -> None:
         url = (

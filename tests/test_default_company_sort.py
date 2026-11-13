@@ -65,8 +65,25 @@ class DefaultCompanySortTests(unittest.TestCase):
         self.assertIn("function syncListingExpandToggles()", SRC)
         self.assertIn("function shownBoardJobs(root)", SRC)
         self.assertIn('id="listing-expand-all"', SRC)
+        self.assertIn('id="listing-copy-visible"', SRC)
+        self.assertIn("function paintListingCopyButton(btn, statusTitle)", SRC)
+        self.assertIn("LISTING_COPY_ICON_SVG", SRC)
+        self.assertIn("async function setShownListingsExpanded(scope, open)", SRC)
+        self.assertIn("LISTING_EXPAND_BATCH_SIZE = 4", SRC)
+        self.assertIn("LISTING_EXPAND_BATCH_MS = 150", SRC)
+        self.assertIn("async function copyVisibleListingsForAi()", SRC)
+        self.assertIn("function listingCardDescriptionText(job)", SRC)
         self.assertIn("color: #fff;", SRC)
-        self.assertIn(".listing-expand-all-row:hover .listing-expand-toggle", SRC)
+        self.assertIn(
+            ".listing-expand-all-row:hover .listing-expand-toggle",
+            SRC,
+        )
+        self.assertIn(
+            ".listing-expand-all-row:hover .listing-copy-visible-btn",
+            SRC,
+        )
+        self.assertIn(".listing-copy-visible-btn", SRC)
+        self.assertNotIn(">Copy visible</button>", SRC)
         self.assertIn(".company-listing-expand-btn", SRC)
         self.assertIn("async function mountVisibleListingShells()", SRC)
         self.assertIn("await mountVisibleListingShells()", SRC)
@@ -81,6 +98,19 @@ class DefaultCompanySortTests(unittest.TestCase):
         self.assertNotIn("Hide applied / screen / rejected / ghosted", SRC)
         self.assertNotIn('id="hide-layoff-prone"', SRC)
         self.assertNotIn('id="hide-applied"', SRC)
+
+    def test_salary_min_filter_is_debounced(self) -> None:
+        """Typing a min salary must not refilter on every keystroke."""
+        self.assertIn("function scheduleSalaryMinFilter()", SRC)
+        self.assertIn("function flushSalaryMinFilter()", SRC)
+        self.assertIn("SALARY_MIN_FILTER_DEBOUNCE_MS = 450", SRC)
+        self.assertIn("scheduleSalaryMinFilter()", SRC)
+        # Immediate filter only on Enter/blur flush, not raw input.
+        block = SRC.split("const filterSalaryMin = document.getElementById('filter-salary-min');", 1)[1]
+        block = block.split("document.querySelector('main')", 1)[0]
+        self.assertIn("addEventListener('input'", block)
+        self.assertIn("scheduleSalaryMinFilter()", block)
+        self.assertNotIn("addEventListener('input', () => {{\n        applyRoleFilter();", block)
 
 
 if __name__ == "__main__":
