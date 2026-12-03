@@ -31821,6 +31821,164 @@ def dedupe_jobs_across_companies(
                 removed += 1
         co.jobs = kept
     return removed
+
+
+# Same employer+title across hosts: prefer ATS, then LinkedIn, then aggregators.
+_SAME_ROLE_ATS_HOST_MARKERS = (
+    "greenhouse.io",
+    "ashbyhq.com",
+    "lever.co",
+    "myworkdayjobs.com",
+    "myworkdaysite.com",
+    "smartrecruiters.com",
+    "icims.com",
+)
+_SAME_ROLE_AGGREGATOR_HOST_MARKERS = (
+    "weworkremotely.com",
+    "remoteok.com",
+    "remotive.com",
+    "remotive.io",
+    "dice.com",
+    "indeed.com",
+    "glassdoor.com",
+)
+_SAME_ROLE_AGGREGATOR_COMPANY_IDS = frozenset(
+    {
+        "weworkremotely",
+        "remoteok",
+        "remotive",
+        "dice",
+    }
+)
+
+
+def job_listing_source_rank(job: Job) -> int:
+    """Lower is better when collapsing same-role cross-source duplicates."""
+    if job_is_linkedin_listing(job):
+        return 50
+    url = str(getattr(job, "url", "") or "").lower()
+    cid = str(getattr(job, "company_id", "") or "").strip().lower()
+    host = ""
+    if url:
+        host = urlparse(url).netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+    for marker in _SAME_ROLE_ATS_HOST_MARKERS:
+        if marker in host or marker in url:
+            return 10
+    if "gh_jid=" in url:
+        return 10
+    for marker in _SAME_ROLE_AGGREGATOR_HOST_MARKERS:
+        if marker in host:
+            return 90
+    if cid in _SAME_ROLE_AGGREGATOR_COMPANY_IDS:
+        return 90
+    # Employer careers / first-party pages still beat LinkedIn and aggregators.
+    return 20
+
+
+def job_same_role_dedupe_key(
+    job: Job,
+    co: CompanyResult | None = None,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[str, str] | None:
+    """Employer + normalized title key for cross-source same-role collapse."""
+    title = linkedin_title_dedupe_key(str(getattr(job, "title", "") or ""))
+    if not title:
+        return None
+    employer_raw = str(getattr(job, "company_name", "") or "").strip()
+    if not employer_raw and co is not None:
+        if not company_result_preserves_posting_employer(co):
+            employer_raw = str(co.name or co.label or co.id or "").strip()
+    if not employer_raw:
+        employer_raw = str(getattr(job, "company_id", "") or "").strip()
+    employer = linkedin_employer_dedupe_key(employer_raw)
+    if cfg and employer_raw:
+        # Align aggregator employer labels with configured company names.
+        mapped = resolve_employer_company_filter_key(employer_raw, cfg)
+        if mapped and mapped != "unknown":
+            mapped_employer = linkedin_employer_dedupe_key(mapped.replace("-", " "))
+            if mapped_employer:
+                employer = mapped_employer
+    if not employer:
+        return None
+    return (employer, title)
+
+
+def job_listing_source_bucket(job: Job) -> str:
+    """Coarse source class for same-role collapse (only cross-class groups dedupe)."""
+    rank = job_listing_source_rank(job)
+    if rank <= 20:
+        return "employer"  # ATS + company careers
+    if rank <= 50:
+        return "linkedin"
+    return "aggregator"
+
+
+def dedupe_same_role_across_sources(
+    results: list[CompanyResult],
+    company_list: list[dict[str, Any]] | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> int:
+    """Keep one card per employer+title when sources differ; prefer ATS.
+
+    Complements apply-key dedupe: WWR/LinkedIn mirrors of a Greenhouse (or careers)
+    posting share a role but not a URL. Same-title openings on one ATS stay.
+    """
+    if cfg is None and company_list is not None:
+        cfg = {"companies": company_list}
+    groups: dict[tuple[str, str], list[tuple[CompanyResult, Job]]] = {}
+    for co in results:
+        for job in co.jobs:
+            role_key = job_same_role_dedupe_key(job, co, cfg=cfg)
+            if role_key is None:
+                continue
+            groups.setdefault(role_key, []).append((co, job))
+    drop: set[tuple[str, str]] = set()
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        buckets = {job_listing_source_bucket(job) for _, job in members}
+        if len(buckets) < 2:
+            # Same source class (e.g. two Greenhouse openings with one title).
+            continue
+        best: tuple[int, int, str, str] | None = None
+        best_pair: tuple[CompanyResult, Job] | None = None
+        for co, job in members:
+            apply_key = job_apply_key(job)
+            rank = job_listing_source_rank(job)
+            desc_len = len(str(getattr(job, "description_text", "") or ""))
+            score = (rank, -desc_len, apply_key, co.id)
+            if (
+                best is None
+                or score[:2] < best[:2]
+                or (score[:2] == best[:2] and apply_key < best[2])
+            ):
+                best = score
+                best_pair = (co, job)
+        if best is None or best_pair is None:
+            continue
+        win_co, win_job = best_pair
+        win_apply = job_apply_key(win_job)
+        for co, job in members:
+            apply_key = job_apply_key(job)
+            if co.id == win_co.id and apply_key == win_apply:
+                continue
+            drop.add((co.id, apply_key))
+    removed = 0
+    for co in results:
+        kept: list[Job] = []
+        for job in co.jobs:
+            apply_key = job_apply_key(job)
+            if (co.id, apply_key) in drop:
+                removed += 1
+            else:
+                kept.append(job)
+        co.jobs = kept
+    return removed
+
+
 # Sidebar scrape dots use this set so counts match default board filters (Stretch is off in HTML).
 SIDEBAR_DEFAULT_MATCH_LEVELS = frozenset({"strong", "good"})
 
@@ -35702,13 +35860,28 @@ def build_html(
             '        <button type="button" class="listing-expand-toggle" id="listing-expand-all" '
             'title="Expand all listings" aria-label="Expand all listings">+</button>\n'
             '        <button type="button" class="listing-copy-visible-btn" id="listing-copy-visible" '
-            'title="Copy titles and descriptions of visible listings for AI" '
-            'aria-label="Copy titles and descriptions of visible listings for AI">'
+            'title="Copy compact listings for AI mass filter" '
+            'aria-label="Copy compact listings for AI mass filter">'
             '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">'
             '<rect x="5.5" y="1.5" width="8" height="10" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/>'
             '<path fill="none" stroke="currentColor" stroke-width="1.4" '
             'd="M3.5 4.5h-1A1.2 1.2 0 0 0 1.3 5.7v8.1A1.2 1.2 0 0 0 2.5 15h8.1a1.2 1.2 0 0 0 1.2-1.2v-1"/>'
             "</svg></button>\n"
+            '        <button type="button" class="listing-hide-by-number-btn" id="listing-hide-by-number" '
+            'title="Hide visible listings by copy numbers (e.g. 1-5 or 1,2,3)" '
+            'aria-label="Hide visible listings by copy numbers">'
+            '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">'
+            '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" '
+            'stroke-linejoin="round" '
+            'd="M1.8 8s2.4-4.2 6.2-4.2S14.2 8 14.2 8s-2.4 4.2-6.2 4.2S1.8 8 1.8 8z"/>'
+            '<circle cx="8" cy="8" r="1.55" fill="none" stroke="currentColor" stroke-width="1.4"/>'
+            '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" '
+            'd="M3.2 12.8 L12.8 3.2"/>'
+            "</svg></button>\n"
+            '<input type="text" class="listing-hide-numbers-input" id="listing-hide-numbers" '
+            'placeholder="1-5" inputmode="text" autocomplete="off" spellcheck="false" '
+            'aria-label="Listing numbers to hide (1-5 or 1,2,3)" '
+            'title="Paste copy numbers: 1-5 or 1,2,3"/>\n'
             "      </div>\n"
             '      <div id="job-listings-body">\n'
             + "\n".join(primary_listings)
@@ -36131,14 +36304,23 @@ def build_html(
     }}
     .listing-expand-all-row:hover .listing-expand-toggle,
     .listing-expand-all-row:hover .listing-copy-visible-btn,
+    .listing-expand-all-row:hover .listing-hide-by-number-btn,
+    .listing-expand-all-row:hover .listing-hide-numbers-input,
+    .listing-expand-all-row:focus-within .listing-expand-toggle,
+    .listing-expand-all-row:focus-within .listing-copy-visible-btn,
+    .listing-expand-all-row:focus-within .listing-hide-by-number-btn,
+    .listing-expand-all-row:focus-within .listing-hide-numbers-input,
     .listing-expand-toggle:focus-visible,
-    .listing-copy-visible-btn:focus-visible {{
+    .listing-copy-visible-btn:focus-visible,
+    .listing-hide-by-number-btn:focus-visible,
+    .listing-hide-numbers-input:focus {{
       opacity: 1;
       pointer-events: auto;
       outline: none;
       border: none;
     }}
-    .listing-copy-visible-btn {{
+    .listing-copy-visible-btn,
+    .listing-hide-by-number-btn {{
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -36156,12 +36338,45 @@ def build_html(
       opacity: 0;
       pointer-events: none;
     }}
-    .listing-copy-visible-btn svg {{
+    .listing-copy-visible-btn svg,
+    .listing-hide-by-number-btn svg {{
       display: block;
       pointer-events: none;
     }}
-    .listing-copy-visible-btn:disabled {{
+    .listing-copy-visible-btn:disabled,
+    .listing-hide-by-number-btn:disabled {{
       cursor: default;
+    }}
+    .listing-hide-numbers-input {{
+      width: 5.75rem;
+      height: 1.35rem;
+      margin: 0;
+      padding: 0 0.35rem;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      border-radius: 3px;
+      background: rgba(0, 0, 0, 0.35);
+      color: #fff;
+      font-size: 0.72rem;
+      line-height: 1.2;
+      opacity: 0;
+      pointer-events: none;
+    }}
+    .listing-hide-numbers-input::placeholder {{
+      color: rgba(255, 255, 255, 0.45);
+    }}
+    .listing-expand-toggle.listing-btn-pressed,
+    .listing-copy-visible-btn.listing-btn-pressed,
+    .listing-hide-by-number-btn.listing-btn-pressed {{
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(1px) scale(0.88);
+      filter: brightness(0.72);
+    }}
+    .company-listing-expand-btn.listing-btn-pressed {{
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(calc(-50% + 1px)) scale(0.88);
+      filter: brightness(0.72);
     }}
     .job-list-toolbar-row {{
       display: flex;
@@ -42479,16 +42694,53 @@ def build_html(
         row.appendChild(copyBtn);
       }}
       paintListingCopyButton(copyBtn);
+      let hideBtn = document.getElementById('listing-hide-by-number');
+      if (!hideBtn) {{
+        hideBtn = document.createElement('button');
+        hideBtn.type = 'button';
+        hideBtn.className = 'listing-hide-by-number-btn';
+        hideBtn.id = 'listing-hide-by-number';
+        row.appendChild(hideBtn);
+      }}
+      paintListingHideByNumberButton(hideBtn);
+      let hideInput = document.getElementById('listing-hide-numbers');
+      if (!hideInput) {{
+        hideInput = document.createElement('input');
+        hideInput.type = 'text';
+        hideInput.className = 'listing-hide-numbers-input';
+        hideInput.id = 'listing-hide-numbers';
+        hideInput.placeholder = '1-5';
+        hideInput.setAttribute('inputmode', 'text');
+        hideInput.setAttribute('autocomplete', 'off');
+        hideInput.setAttribute('spellcheck', 'false');
+        hideInput.setAttribute('aria-label', 'Listing numbers to hide (1-5 or 1,2,3)');
+        hideInput.title = 'Paste copy numbers: 1-5 or 1,2,3';
+        row.appendChild(hideInput);
+      }}
     }}
 
     const LISTING_COPY_DEFAULT_TITLE =
-      'Copy titles and descriptions of visible listings for AI';
+      'Copy compact listings for AI mass filter';
     const LISTING_COPY_ICON_SVG =
       '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">'
       + '<rect x="5.5" y="1.5" width="8" height="10" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/>'
       + '<path fill="none" stroke="currentColor" stroke-width="1.4" '
       + 'd="M3.5 4.5h-1A1.2 1.2 0 0 0 1.3 5.7v8.1A1.2 1.2 0 0 0 2.5 15h8.1a1.2 1.2 0 0 0 1.2-1.2v-1"/>'
       + '</svg>';
+    const LISTING_HIDE_DEFAULT_TITLE =
+      'Hide visible listings by copy numbers (e.g. 1-5 or 1,2,3)';
+    const LISTING_HIDE_ICON_SVG =
+      '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">'
+      + '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" '
+      + 'stroke-linejoin="round" '
+      + 'd="M1.8 8s2.4-4.2 6.2-4.2S14.2 8 14.2 8s-2.4 4.2-6.2 4.2S1.8 8 1.8 8z"/>'
+      + '<circle cx="8" cy="8" r="1.55" fill="none" stroke="currentColor" stroke-width="1.4"/>'
+      + '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" '
+      + 'd="M3.2 12.8 L12.8 3.2"/>'
+      + '</svg>';
+    const LISTING_COPY_COMPACT_MAX_CHARS = 2400;
+    const LISTING_COPY_DUTY_SHARE = 0.5;
+    const LISTING_BTN_PRESS_MS = 160;
 
     function paintListingCopyButton(btn, statusTitle) {{
       if (!btn) return;
@@ -42496,6 +42748,142 @@ def build_html(
       const title = statusTitle || LISTING_COPY_DEFAULT_TITLE;
       btn.title = title;
       btn.setAttribute('aria-label', title);
+    }}
+
+    function paintListingHideByNumberButton(btn, statusTitle) {{
+      if (!btn) return;
+      if (!btn.querySelector('svg')) btn.innerHTML = LISTING_HIDE_ICON_SVG;
+      const title = statusTitle || LISTING_HIDE_DEFAULT_TITLE;
+      btn.title = title;
+      btn.setAttribute('aria-label', title);
+    }}
+
+    function parseListingHideNumbers(raw) {{
+      const nums = new Set();
+      const text = String(raw || '').trim();
+      if (!text) return [];
+      // Split on commas/semicolons only (not spaces) so "1 - 5" stays one token.
+      for (const part of text.split(/[,;]+/)) {{
+        const token = part.trim();
+        if (!token) continue;
+        const range = token.match(/^(\\d+)\\s*[-–—]\\s*(\\d+)$/);
+        if (range) {{
+          let a = parseInt(range[1], 10);
+          let b = parseInt(range[2], 10);
+          if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+          if (a > b) {{ const tmp = a; a = b; b = tmp; }}
+          // Cap runaway ranges from typos like 1-99999.
+          const maxSpan = 500;
+          if (b - a > maxSpan) b = a + maxSpan;
+          for (let i = a; i <= b; i += 1) {{
+            if (i >= 1) nums.add(i);
+          }}
+          continue;
+        }}
+        // Space-separated singles inside one comma field: "1 2 3"
+        for (const piece of token.split(/\\s+/)) {{
+          if (!/^\\d+$/.test(piece)) continue;
+          const n = parseInt(piece, 10);
+          if (Number.isFinite(n) && n >= 1) nums.add(n);
+        }}
+      }}
+      return [...nums].sort((a, b) => a - b);
+    }}
+
+    async function hideVisibleListingsByNumbers() {{
+      const hideBtn = document.getElementById('listing-hide-by-number');
+      const hideInput = document.getElementById('listing-hide-numbers');
+      const nums = parseListingHideNumbers(hideInput?.value);
+      // Snapshot current visible order first — same 1..N as Copy compact.
+      const jobs = shownBoardJobs();
+      const targets = [];
+      for (const n of nums) {{
+        if (n >= 1 && n <= jobs.length) targets.push(jobs[n - 1]);
+      }}
+      if (!targets.length) {{
+        if (hideBtn) {{
+          paintListingHideByNumberButton(
+            hideBtn,
+            nums.length ? 'No matching visible listing numbers' : 'Enter numbers like 1-5 or 1,2,3'
+          );
+          setTimeout(() => {{
+            if (hideBtn.title.startsWith('No matching') || hideBtn.title.startsWith('Enter numbers')) {{
+              paintListingHideByNumberButton(hideBtn);
+            }}
+          }}, 2200);
+        }}
+        return;
+      }}
+      if (hideBtn) {{
+        hideBtn.disabled = true;
+        paintListingHideByNumberButton(hideBtn, `Hiding ${{targets.length}}…`);
+      }}
+      try {{
+        // Batch like hideVisibleActiveJobsForCompany: one store write + one UI refresh.
+        const store = readPipeline();
+        const pending = [];
+        for (const job of targets) {{
+          const sel = job.querySelector('.pipeline-status');
+          const key = pipelineKeyForJob(job) || sel?.dataset?.applyKey;
+          if (!key) continue;
+          if (sel) sel.value = 'pass';
+          const prev = store[key] || {{}};
+          const meta = snapshotJobMeta(job);
+          const entry = mergePipelineEntry(prev, 'pass', meta, true);
+          if (entry) store[key] = entry;
+          else delete store[key];
+          pending.push({{ key, prev, meta, job, entry }});
+        }}
+        if (!pending.length) {{
+          if (hideBtn) {{
+            paintListingHideByNumberButton(hideBtn, 'No matching visible listing numbers');
+            setTimeout(() => {{
+              if (hideBtn.title.startsWith('No matching')) paintListingHideByNumberButton(hideBtn);
+            }}, 2200);
+          }}
+          return;
+        }}
+        writePipeline(store);
+        for (const row of pending) {{
+          syncJobPipelineUi(row.job, 'pass');
+          applyPipelineJobPlacement(row.job, row.entry, 'pass');
+        }}
+        applyHideApplied();
+        void applyRoleFilter();
+        void updateStats();
+        if (location.protocol === 'https:') {{
+          for (const row of pending) {{
+            await persistNasPipelineRow(row.key, 'pass', row.prev, row.meta);
+          }}
+        }} else {{
+          await ensureRuntimeFileLinked();
+          await persistPipeline(readPipeline());
+        }}
+        if (hideInput) hideInput.value = '';
+        if (hideBtn) {{
+          const doneTitle = `Hidden ${{pending.length}} listing${{pending.length === 1 ? '' : 's'}}`;
+          paintListingHideByNumberButton(hideBtn, doneTitle);
+          setTimeout(() => {{
+            if (hideBtn.title === doneTitle) paintListingHideByNumberButton(hideBtn);
+          }}, 2200);
+        }}
+      }} catch (err) {{
+        if (hideBtn) paintListingHideByNumberButton(hideBtn, 'Hide failed');
+        console.warn('hideVisibleListingsByNumbers failed', err);
+        setTimeout(() => {{
+          if (hideBtn && hideBtn.title === 'Hide failed') paintListingHideByNumberButton(hideBtn);
+        }}, 2200);
+      }} finally {{
+        if (hideBtn) hideBtn.disabled = false;
+      }}
+    }}
+
+    function flashListingButtonPress(btn) {{
+      if (!btn) return;
+      btn.classList.add('listing-btn-pressed');
+      window.setTimeout(() => {{
+        btn.classList.remove('listing-btn-pressed');
+      }}, LISTING_BTN_PRESS_MS);
     }}
 
     async function setShownListingsExpanded(scope, open) {{
@@ -42558,6 +42946,34 @@ def build_html(
           out = out.slice(m[0].length);
         }}
       }}
+      // Eightfold / Dexcom SPA dumps are not usable JDs — return empty so AI
+      // copy can fall back to stored/lazy description_text instead of a
+      // hard-coded failure string Gemini would treat as the listing.
+      if (listingCopyTextIsSpaDump(out)) {{
+        return '';
+      }}
+      // LinkedIn guest auth / AI-upsell walls — keep pay + body when possible.
+      if (
+        /Forgot password\\?/i.test(out)
+        || /Sign in with Email/i.test(out)
+        || /Use AI to assess how you fit/i.test(out)
+        || /Am I a good fit for this job\\?/i.test(out)
+      ) {{
+        const payBlock = out.search(/(?:[\\w .,&'\\-]+ provided pay range|Base pay range\\s*\\$)/i);
+        if (payBlock >= 0) out = out.slice(payBlock);
+        out = out.replace(
+          /(?:Email or phone\\s*)?(?:Password\\s*Show\\s*)?Forgot password\\?\\s*Sign in(?:\\s*Sign in with Email)?\\s*(?:or\\s*)?New to LinkedIn\\?\\s*Join now\\s*(?:By clicking Continue[\\s\\S]*?Cookie Policy\\s*\\.?\\s*)?/gi,
+          ' '
+        );
+        out = out.replace(
+          /(?:Save\\s*)?Report this job\\s*(?:Use AI to assess how you fit[\\s\\S]*?(?:Cookie Policy\\s*\\.?\\s*)?)*/gi,
+          ' '
+        );
+        out = out.replace(
+          /(?:Email or phone|Password Show|Forgot password\\?|Sign in with Email|New to LinkedIn\\? Join now|Use AI to assess how you fit|Am I a good fit for this job\\?|Tailor my resume|Sign in to (?:access|evaluate|tailor)[^.]*\\.?|Get AI-powered advice[^.]*\\.?)\\s*/gi,
+          ' '
+        );
+      }}
       // LinkedIn guest chrome after the posting body.
       const linkedInFoot = out.search(/\\bShow more\\s*Show less\\b/i);
       if (linkedInFoot >= 0) out = out.slice(0, linkedInFoot);
@@ -42570,7 +42986,472 @@ def build_html(
       }}
       out = out.replace(/\\bReferrals increase your chances[\\s\\S]*$/i, '');
       out = out.replace(/\\bSee who you know[\\s\\S]*$/i, '');
+      // Compensation / offer walls that steal the compact budget.
+      const offerCut = out.search(
+        /\\b(?:what \\w+ can offer|base salary is only one component|this role may be eligible for discretionary bonuses|employees comprehensive benefits)\\b/i
+      );
+      if (offerCut > 600) out = out.slice(0, offerCut);
+
+      // We Work Remotely site chrome / footer.
+      out = out.replace(
+        /^[\\s\\S]*?(?:AI Auto-Apply\\s+Save job|Apply now\\s+AI Auto-Apply\\s+Save job)/i,
+        ''
+      );
+      const wwrFoot = out.search(/\\b(?:©\\s*20\\d{{2}}\\s*We Work Remotely|NOTETAKER Focus on the interview)\\b/i);
+      if (wwrFoot > 200) out = out.slice(0, wwrFoot);
+      out = out.replace(/\\bGlobal PayrollFind Jobs[\\s\\S]*?(?=\\b(?:About |What |Who |The Role|Responsibilities)\\b)/i, '');
+      // Careers-site nav dumps (NetApp / Amgen style).
+      if (/Skip to main content/i.test(out.slice(0, 800))) {{
+        const bodyStart = out.search(
+          /\\b(?:Job Summary|Responsibilities|What you.?ll do|About the [Rr]ole|Overview|Role Summary)\\b/
+        );
+        if (bodyStart > 0) out = out.slice(bodyStart);
+      }}
+      // Interview privacy / AI-recording footers (Reddit etc.) — not duties.
+      // Always cut (even mid-paragraph / short header-only bodies) so Gemini
+      // never receives privacy text under "What you'll do".
+      const privacyCut = out.search(
+        /\\b(?:Interviews will be recorded|You will have the opportunity to opt out of recording|During the interview,? we will collect|(?:Applicant|Candidate) Privacy(?: Notice)?|privacy (?:policy|notice) for (?:job )?applicants)\\b/i
+      );
+      if (privacyCut >= 0) out = out.slice(0, privacyCut);
+      // Legal / EEO / benefits walls — keep earlier body for mass filtering.
+      const legalCut = out.search(
+        /\\b(?:Equal (?:Employment )?Opportunity|EEO Statement|Our Commitment to Inclusion|Non-Discrimination and Equal Employment|Applicant Privacy|Candidate Privacy|Fraudulent Employment Offers)\\b/i
+      );
+      if (legalCut > 500) out = out.slice(0, legalCut);
       return tidyPlainDescription(out);
+    }}
+
+    function listingCopyTextIsSpaDump(text) {{
+      const raw = String(text || '');
+      const head = raw.slice(0, 2400);
+      return (
+        /"themeOptions"/.test(head)
+        || /"pcsxConfig"/.test(head)
+        || (/^\\s*\\{{/.test(raw) && /"domain"\\s*:/.test(head) && /"configPath"\\s*:/.test(head))
+      );
+    }}
+
+    function listingCopyTextUsableForAi(text) {{
+      const cleaned = tidyPlainDescription(text);
+      if (!cleaned || cleaned.length < 80) return false;
+      if (/Listing page failed to load a usable job description/i.test(cleaned)) return false;
+      if (listingCopyTextIsSpaDump(cleaned)) return false;
+      return true;
+    }}
+
+    // Dual-budget compact copy (mirrors preview_compact_copy.proposed_compact).
+    const LC_DUTY_MARK =
+      /\\b(?:responsibilities|what you.?ll do|what you will do|what you.?ll be doing|what will you be doing|what your impact will be|day[- ]to[- ]day|in this role|you will|your role|key responsibilities|duties|about the (?:role|job)|about this rol[le]|the role|role overview|how you.?ll make an impact|as a (?:staff|senior|principal|distinguished)?\\s*(?:backend |frontend |full[- ]?stack |software |platform |security |data )?(?:engineer|manager|architect|director))\\b/i;
+    const LC_REQ_PROSE_FALSE =
+      /^(?:[-*•]\\s*)?requirements\\s*(?:,|and\\b|at\\b|into\\b|of\\b|associated\\b|for\\b)/i;
+    const LC_REQ_MARK =
+      /\\b(?:requirements|qualifications|minimum qualifications|preferred qualifications|basic qualifications|required skills|must[- ]haves?|nice[- ]to[- ]haves?|who you (?:are|might be)|who we.?re looking for|what we.?re looking for|what we need to see|what makes you a great fit|what you bring|you bring|your background might look|years? (?:of )?experience|bachelor|master.?s|degree)\\b/i;
+    const LC_REQ_SECTION =
+      /(?:^|[\\n.!?])\\s*(?:\\*{{1,2}}|_{{1,2}}|#+\\s*|[-*•]\\s*)?(?:minimum |basic |preferred |required )?(?:requirements|qualifications|required skills)\\b(?!\\s*(?:,|and\\b|at\\b|into\\b|of\\b|associated\\b|for\\b))/i;
+    const LC_FLUFF_MARK =
+      /\\b(?:about us|about the company|who we are|our mission|our vision|our values|our culture|why join|why work|life at|benefits|perks|what we offer|what we value|equal opportunity|diversity and inclusion|compensation and benefits|we(?:'| a)re (?:a |an |the )?(?:global|leading|passionate)|change the world|best place to work|forbes cloud|nasdaq:|employee stock purchase|restricted stock|discretionary bonuses|equity package)\\b/i;
+    const LC_FLUFF_OPENER =
+      /^\\s*(?:[-*•]\\s*)?(?:about\\s+(?:us|the company|our company|the organization|our team(?:s)?|life360|scribd(?:(?:,)?\\s*inc\\.?)?|[A-Z][\\w&.\\-]{{2,20}})|about\\s+[A-Z][\\w&.\\-]*(?:\\s+[A-Z][\\w&.\\-]*){{0,4}}\\s+at\\s+[A-Z]|who we are|who are we\\??|why \\w+\\??|our mission|company description|\\*{{0,2}}company description\\*{{0,2}}|united states\\s+full time\\s+r\\d|location\\(?s\\)?:|at\\s+[A-Z][\\w&.\\-]*(?:\\s+[A-Z][\\w&.\\-]*){{0,4}}\\s*,\\s*we|[A-Z][\\w&.\\-]*(?:\\s+[A-Z][\\w&.\\-]*){{0,3}}\\s*\\((?:NASDAQ|NYSE):\\s*[A-Z]{{1,5}}\\)|(?:gitlab|grafana labs|nvidia|toast|jfrog)\\b.{{0,60}}\\b(?:is|has been|creates|we.?re)\\b|we breathe life|your work days are brighter|we(?:'| a)re obsessed with)/is;
+    const LC_ROLE_ABOUT = /\\babout the (?:role|team|position|job|opportunity)\\b/i;
+    const LC_COMP_ONLY =
+      /\\b(?:discretionary bonuses|equity package|restricted stock|employee stock purchase|base salary is only one component|compensation package|what \\w+ can offer)\\b/i;
+    const LC_TECH_SRC = '\\\\b(?:kubernetes|k8s|terraform|aws|gcp|azure|ci\\\\/?cd|python|golang|\\\\bgo\\\\b|observability|on-call|sre|devops|docker|linux|prometheus|grafana|jenkins|ansible|helm|istio|postgresql|postgres|mysql|redis|kafka|platform)\\\\b';
+    const LC_YEARS_SRC = '\\\\b\\\\d\\\\+?\\\\s+years?\\\\b';
+    const LC_AFTER_BREAK = '(?:^|[\\\\n.!?])\\\\s*(?:\\\\*{{1,2}}|_{{1,2}}|#+\\\\s*)?\\\\s*';
+    const LC_INLINE_ROLE = new RegExp(
+      LC_AFTER_BREAK
+      + '(?:about the (?:role|job)|about this rol[le]\\\\*?|the role|what you.?ll do|what you will do|what you.?ll be doing|what will you be doing|what your impact will be|what we are building|what we.?re looking for|what we need to see|responsibilities|requirements\\\\b(?!\\\\s*(?:,|and\\\\b|at\\\\b|into\\\\b|of\\\\b|associated\\\\b|for\\\\b))|ingredients\\\\?\\\\*?|qualifications|required skills|who you are|about this (?:team and )?role|role overview|your impact(?: on our mission)?|about the role:|in this role\\\\b|as a [A-Z][^\\\\n,]{{0,80}}(?:engineer|manager|architect|director|lead)\\\\b|staff (?:backend|software|platform|data) engineer\\\\b|you(?:\\x27| wi)ll(?:\\\\.\\\\.\\\\.|…|:)?\\\\s*(?:be|own|lead|design|build|work|collaborate|guide)?|we(?:\\x27| a)re (?:looking for|seeking)|ready to build)',
+      'i'
+    );
+    const LC_STRONG_ROLE = new RegExp(
+      LC_AFTER_BREAK
+      + '(?:in this role\\\\b|what you.?ll do|what you will do|what you.?ll be doing|what will you be doing|what your impact will be|what we need to see|about this rol[le]\\\\*?\\\\s*\\\\(?\\\\s*responsibilities\\\\)?|ingredients\\\\?\\\\*?\\\\s*\\\\(?\\\\s*requirements\\\\)?|responsibilities\\\\b|requirements\\\\b(?!\\\\s*(?:,|and\\\\b|at\\\\b|into\\\\b|of\\\\b|associated\\\\b|for\\\\b))|what makes you a great fit|staff (?:backend|software|platform|data) engineer\\\\b|as a [A-Z][^\\\\n,]{{0,80}}(?:engineer|manager|architect|director|lead)\\\\b|you(?:\\x27| wi)ll(?:\\\\.\\\\.\\\\.|…|:)?\\\\s*(?:own|be responsible|lead|design|build|guide))',
+      'i'
+    );
+    const LC_RESP_HDR = new RegExp(
+      '(?:^|[\\\\n.!?\\\\*]|\\\\*\\\\*)\\\\s*(?:\\\\*{{1,2}}|_{{1,2}}|#+\\\\s*)?\\\\s*responsibilities\\\\b',
+      'i'
+    );
+    const LC_EMBEDDED_REQ = new RegExp(
+      '(?:^|[\\\\n.!?])\\\\s*(?:(?:minimum |basic |preferred |required )?qualifications\\\\b|required skills\\\\b|what (?:we need to see|makes you a great fit|we.?re looking for)\\\\b|your background might look|who you are\\\\b|requirements\\\\b(?!\\\\s*(?:,|and\\\\b|at\\\\b|into\\\\b|of\\\\b|associated\\\\b|for\\\\b))|(?:bachelor|master|phd).{{0,100}}?\\\\d\\\\+?\\\\s+years?|\\\\b\\\\d\\\\+?\\\\s+years?\\\\b.{{0,60}}\\\\b(?:experience|expertise)\\\\b)',
+      'i'
+    );
+    const LC_LINKEDIN_APPLICANT =
+      /^(?:.*?\\b(?:\\d+\\s+applicants?|be among the first\\s+\\d+\\s+applicants?|see who\\s+.+?\\s+hired for this role)\\b\\s*)+/is;
+
+    function lcCountMatches(source, text) {{
+      if (!text) return 0;
+      const m = String(text).match(new RegExp(source, 'gi'));
+      return m ? m.length : 0;
+    }}
+
+    function extractListingPayRangeLine(text) {{
+      let m = String(text || '').match(
+        /Base pay range\\s*(\\$[\\d,]+(?:\\.\\d+)?(?:\\/yr|\\/year)?\\s*-\\s*\\$[\\d,]+(?:\\.\\d+)?(?:\\/yr|\\/year)?)/i
+      );
+      if (m) return tidyPlainDescription('Base pay range ' + m[1]);
+      m = String(text || '').match(/\\$[\\d,]+(?:\\.\\d+)?(?:\\/yr|\\/year)?\\s*-\\s*\\$[\\d,]+(?:\\.\\d+)?(?:\\/yr|\\/year)?/);
+      if (m) {{
+        const ctx = String(text).slice(Math.max(0, m.index - 80), m.index + m[0].length + 40);
+        if (/pay range|salary|compensation/i.test(ctx)) {{
+          return tidyPlainDescription('Base pay range ' + m[0]);
+        }}
+      }}
+      return '';
+    }}
+
+    function truncateListingCopyAt(text, maxChars) {{
+      const body = tidyPlainDescription(text);
+      if (!body) return '';
+      if (body.length <= maxChars) return body;
+      let slice = body.slice(0, maxChars);
+      const paraBreak = slice.lastIndexOf('\\n\\n');
+      const sentenceBreak = slice.lastIndexOf('. ');
+      const cutAt = Math.max(paraBreak, sentenceBreak >= 0 ? sentenceBreak + 1 : -1);
+      if (cutAt > maxChars * 0.55) slice = slice.slice(0, cutAt);
+      return tidyPlainDescription(slice) + '\\n…';
+    }}
+
+    function listingCopyParagraphs(text) {{
+      const parts = tidyPlainDescription(text).split(/\\n\\s*\\n/);
+      const out = [];
+      for (let p of parts) {{
+        p = tidyPlainDescription(p);
+        if (!p) continue;
+        if (p.length > 900 && p.includes('\\n- ')) {{
+          out.push(...p.split(/(?=\\n- )/).map(tidyPlainDescription).filter(Boolean));
+          continue;
+        }}
+        if (p.length > 900) {{
+          const matches = [...p.matchAll(new RegExp(LC_INLINE_ROLE.source, 'gi'))];
+          if (matches.length >= 2 || (matches.length && matches[0].index > 120)) {{
+            const idxs = [0, ...matches.map((x) => x.index), p.length];
+            const cuts = [...new Set(idxs)].sort((a, b) => a - b);
+            for (let i = 0; i < cuts.length - 1; i++) {{
+              const chunk = tidyPlainDescription(p.slice(cuts[i], cuts[i + 1]));
+              if (chunk) out.push(chunk);
+            }}
+            continue;
+          }}
+        }}
+        out.push(p);
+      }}
+      return out;
+    }}
+
+    function classifyListingCopyPara(p) {{
+      const head = p.slice(0, 180);
+      // Interview privacy footers start with "You will…" and must never pack as duties.
+      if (
+        /\\b(?:opt out of recording|categories of personal information|Sensory Information|interview(?:s)? will be recorded|During the interview,? we will collect)\\b/i.test(p)
+      ) {{
+        return 'fluff';
+      }}
+      if (LC_COMP_ONLY.test(head) || /^\\s*(?:what we value|what \\w+ can offer)\\b/i.test(head)) return 'fluff';
+      if (LC_COMP_ONLY.test(p) && !LC_DUTY_MARK.test(p) && !/\\d\\+?\\s+years?/i.test(p) && lcCountMatches(LC_TECH_SRC, p) <= 1) return 'fluff';
+      if (LC_REQ_PROSE_FALSE.test(p) && !/\\d\\+?\\s+years?/i.test(head)) return LC_DUTY_MARK.test(p) ? 'duty' : 'other';
+      if (LC_ROLE_ABOUT.test(head) || LC_DUTY_MARK.test(head) || /about this rol[le]|what you.?ll be doing|what your impact will be|what we need to see/i.test(head)) {{
+        if (LC_REQ_MARK.test(head) && !LC_DUTY_MARK.test(head) && !LC_ROLE_ABOUT.test(head) && !LC_REQ_PROSE_FALSE.test(head)) return 'req';
+        return 'duty';
+      }}
+      if (LC_REQ_MARK.test(head) && !LC_REQ_PROSE_FALSE.test(head) && !LC_FLUFF_OPENER.test(head) && !LC_COMP_ONLY.test(p)) {{
+        if (LC_COMP_ONLY.test(p) || /equity package|stock purchase|bonus/i.test(p.slice(0, 240))) return 'fluff';
+        return 'req';
+      }}
+      if (LC_FLUFF_OPENER.test(head) && !LC_ROLE_ABOUT.test(head) && !LC_DUTY_MARK.test(head) && !LC_REQ_MARK.test(head)) return 'fluff';
+      if (LC_FLUFF_MARK.test(head) && !LC_DUTY_MARK.test(head) && !LC_REQ_MARK.test(head) && !LC_ROLE_ABOUT.test(head) && lcCountMatches(LC_YEARS_SRC, p) === 0 && lcCountMatches(LC_TECH_SRC, p) <= 1) return 'fluff';
+      if (LC_DUTY_MARK.test(p) && LC_REQ_MARK.test(p)) return p.search(LC_DUTY_MARK) <= p.search(LC_REQ_MARK) ? 'duty' : 'req';
+      if (LC_REQ_MARK.test(p) || /\\d\\+?\\s+years?/i.test(p)) return 'req';
+      if (LC_DUTY_MARK.test(p) || LC_ROLE_ABOUT.test(p)) return 'duty';
+      if (LC_FLUFF_MARK.test(p) && lcCountMatches(LC_TECH_SRC, p) <= 1) return 'fluff';
+      return 'other';
+    }}
+
+    function listingCopyDensityScore(p) {{
+      let score = 0;
+      score += 3 * lcCountMatches(LC_YEARS_SRC, p);
+      score += 2 * lcCountMatches(LC_TECH_SRC, p);
+      score += 2 * lcCountMatches('\\\\b(?:must|required|prefer(?:red)?|experience|responsib|qualif|build|operate|own|maintain|design)\\\\b', p);
+      score -= 2 * lcCountMatches('\\\\b(?:mission|culture|perks|inclusive|passionate|belonging|world-?class|snack|pto)\\\\b', p);
+      const n = p.length;
+      if (n >= 80 && n <= 600) score += 1;
+      if (n < 40) score -= 1;
+      if (LC_ROLE_ABOUT.test(p) || LC_DUTY_MARK.test(p.slice(0, 200))) score += 4;
+      return score;
+    }}
+
+    function bestListingInlineRoleCut(text) {{
+      const strong = text.match(LC_STRONG_ROLE);
+      if (strong) return {{ index: strong.index, text: strong[0] }};
+      const soft = text.match(LC_INLINE_ROLE);
+      if (soft) return {{ index: soft.index, text: soft[0] }};
+      return null;
+    }}
+
+    function dropListingOrphanLead(text) {{
+      let body = tidyPlainDescription(text);
+      if (!body) return body;
+      body = body.replace(/^(?:[.\\u2022]\\s+)+/, '');
+      body = body.replace(/^(?:\\*{{1,2}})?(responsibilities|requirements|qualifications|required skills)(?:\\*{{1,2}})?/i, '$1');
+      body = tidyPlainDescription(body);
+      if (LC_REQ_PROSE_FALSE.test(body)) {{
+        const re = new RegExp(LC_AFTER_BREAK + '(?:The Role\\\\b|About the (?:role|job)\\\\b|What you.?ll do|Responsibilities\\\\b|Qualifications\\\\b|Required Skills\\\\b|In this role\\\\b|You will\\\\b)', 'i');
+        const m = body.match(re);
+        if (m && m.index > 0) return tidyPlainDescription(body.slice(m.index).replace(/^[\\n.!?]\\s*/, '')) || body;
+        return body;
+      }}
+      if (/^[a-z]/.test(body)) {{
+        const bullet = body.match(/(?:^|[\\n])\\s*(?:[-*•+]|\\d+[.)])\\s+\\S/m);
+        if (bullet && bullet.index < 100) return tidyPlainDescription(body.slice(bullet.index).replace(/^[\\n\\s]+/, '')) || body;
+        const stub = body.match(/^[a-z][^.\\n]{{0,40}}\\.\\s+/);
+        if (stub) {{
+          const rest = body.slice(stub[0].length);
+          if (rest && (/^[A-Z]/.test(rest) || /^[-*•+]/.test(rest))) return tidyPlainDescription(rest) || body;
+        }}
+      }}
+      if (/^(?:[-*•+]\\s*)?(?:[A-Z]|Base pay range|\\$|\\.?\\s*(?:What |About |As a |You will|The Role|Responsib|Require|Qualif|In this|This role|Job ))/.test(body)) return body;
+      const jump = new RegExp(LC_AFTER_BREAK + '(?:This role\\\\b|The Role\\\\b|Job Duties\\\\b|Responsibilities\\\\b|Requirements\\\\b(?!\\\\s*(?:,|and\\\\b|at\\\\b|into\\\\b|of\\\\b|associated\\\\b|for\\\\b))|Qualifications\\\\b|Required Skills\\\\b|About (?:the |this )?|What (?:you|we|will)|As a |You will|In this role|We are (?:seeking|looking)|Base pay range)', 'i');
+      const m = body.match(jump);
+      if (m && m.index >= 0) {{
+        let frag = body.slice(m.index).replace(/^[\\n.!?]\\s*/, '').replace(/^\\*{{1,2}}\\s*/, '');
+        frag = frag.replace(/^(?:\\*{{1,2}})?(responsibilities|requirements|qualifications|required skills)(?:\\*{{1,2}})?/i, '$1');
+        return tidyPlainDescription(frag) || body;
+      }}
+      return body;
+    }}
+
+    function peelListingLeadingFluff(text) {{
+      const paras = listingCopyParagraphs(text);
+      if (!paras.length) return text;
+      const kept = [];
+      let started = false;
+      for (const p of paras) {{
+        const kind = classifyListingCopyPara(p);
+        if (!started) {{
+          if (kind === 'duty' || kind === 'req') {{
+            if (/^\\s*(?:[-*•]\\s*)?about the job\\b/i.test(p) && !/\\bin this role\\b|what you.?ll do|responsibilities|\\b(?:build|design|own|lead|architect|develop|operate|implement|serve as)\\b/i.test(p) && p.length < 280) continue;
+            if (/company description|united states\\s+full time\\s+r\\d/i.test(p.slice(0, 120))) {{
+              const rm = p.match(LC_RESP_HDR) || p.match(/\\bresponsibilities\\b/i);
+              if (rm && rm.index > 40) {{ started = true; kept.push(tidyPlainDescription(p.slice(rm.index))); continue; }}
+            }}
+            started = true; kept.push(p);
+          }} else if (kind === 'fluff') {{
+            if (/company description|united states\\s+full time\\s+r\\d/i.test(p.slice(0, 120))) {{
+              const rm = p.match(LC_RESP_HDR) || p.match(/\\bresponsibilities\\b/i);
+              if (rm && rm.index > 40) {{ started = true; kept.push(tidyPlainDescription(p.slice(rm.index))); continue; }}
+            }}
+            const cut = bestListingInlineRoleCut(p);
+            if (cut && (cut.index > 80 || p.length > 600)) {{ started = true; kept.push(tidyPlainDescription(p.slice(cut.index))); }}
+          }} else if (kind === 'other' && (lcCountMatches(LC_TECH_SRC, p) || /\\d\\+?\\s+years?/i.test(p) || listingCopyDensityScore(p) >= 4)) {{
+            const cut = bestListingInlineRoleCut(p);
+            if (cut && cut.index > 160 && (LC_FLUFF_OPENER.test(p.slice(0, 160)) || /\\bculture\\b|scaling fast|open-source legacy|career-defining/i.test(p.slice(0, 220)))) {{
+              started = true; kept.push(tidyPlainDescription(p.slice(cut.index)));
+            }} else if (/\\bculture\\b|scaling fast|open-source legacy|career-defining opportunity/i.test(p.slice(0, 220)) && !cut) {{
+              // keep looking
+            }} else {{ started = true; kept.push(p); }}
+          }}
+          continue;
+        }}
+        if (kind !== 'fluff') kept.push(p);
+      }}
+      if (kept.length) return dropListingOrphanLead(tidyPlainDescription(kept.join('\\n\\n')));
+      const cut = bestListingInlineRoleCut(text);
+      if (cut && cut.index > 40) return dropListingOrphanLead(tidyPlainDescription(text.slice(cut.index)));
+      return dropListingOrphanLead(text);
+    }}
+
+    function splitListingEmbeddedReq(p) {{
+      if (!p || p.length < 400) return [p, ''];
+      let best = null;
+      const re = new RegExp(LC_EMBEDDED_REQ.source, 'gi');
+      let m;
+      while ((m = re.exec(p)) !== null) {{
+        if (m.index < 220) continue;
+        if (LC_REQ_PROSE_FALSE.test(p.slice(m.index, m.index + 40))) continue;
+        best = m; break;
+      }}
+      if (!best) return [p, ''];
+      const duty = tidyPlainDescription(p.slice(0, best.index));
+      const req = tidyPlainDescription(p.slice(best.index));
+      if (duty.length < 120 || req.length < 80) return [p, ''];
+      return [duty, req];
+    }}
+
+    function extractListingReqFallback(text, budget) {{
+      if (budget < 120 || !text) return '';
+      const patterns = [
+        /what we need to see\\s*:?\\s*/i,
+        /what makes you a great fit\\s*:?\\s*/i,
+        /your background might look\\s*:?\\s*/i,
+        /(?:^|[\\n.!?])\\s*required skills\\s*:?\\s*/i,
+        /(?:^|[\\n.!?])\\s*(?:minimum |basic |preferred )?qualifications\\s*:?\\s*/i,
+        /(?:^|[\\n.!?])\\s*requirements\\b(?!\\s*(?:,|and\\b|at\\b|into\\b|of\\b|associated\\b|for\\b))\\s*:?\\s*/i,
+        /ingredients\\?\\*?\\s*\\(?\\s*requirements\\)?\\s*/i,
+        /who you are\\s*:?\\s*/i,
+      ];
+      let best = null;
+      for (const pat of patterns) {{
+        const m = text.match(pat);
+        if (!m) continue;
+        if (best === null || m.index < best.index) best = m;
+      }}
+      if (!best) {{
+        const m = text.match(/(?:bachelor|master|phd|degree).{{0,120}}?\\d\\+?\\s+years?|\\b\\d\\+?\\s+years?\\b.{{0,80}}\\b(?:experience|expertise)\\b/i);
+        if (!m) return '';
+        return dropListingOrphanLead(truncateListingCopyAt(text.slice(Math.max(0, m.index - 40)), budget));
+      }}
+      let chunk = text.slice(best.index);
+      const stop = chunk.slice(80).search(/\\b(?:benefits|compensation|what we offer|equal opportunity|why you.?ll thrive)\\b/i);
+      if (stop >= 0) chunk = chunk.slice(0, 80 + stop);
+      return dropListingOrphanLead(truncateListingCopyAt(chunk, budget));
+    }}
+
+    function extractListingDutyFallback(text, budget) {{
+      if (budget < 120 || !text) return '';
+      const patterns = [
+        /(?:^|[\\n.!?])\\s*(?:\\*{{1,2}}|[-*•]\\s*)?about the (?:role|job)\\b/i,
+        /(?:^|[\\n.!?])\\s*(?:\\*{{1,2}}|[-*•]\\s*)?the role\\b/i,
+        /(?:^|[\\n.!?])\\s*(?:\\*{{1,2}}|[-*•]\\s*)?what you.?ll do\\b/i,
+        /(?:^|[\\n.!?])\\s*(?:\\*{{1,2}}|[-*•]\\s*)?what you will do\\b/i,
+        /(?:^|[\\n.!?])\\s*(?:\\*{{1,2}}|[-*•]\\s*)?responsibilities\\b/i,
+        /(?:^|[\\n.!?])\\s*(?:\\*{{1,2}}|[-*•]\\s*)?in this role\\b/i,
+        /(?:^|[\\n.!?])\\s*(?:\\*{{1,2}}|[-*•]\\s*)?day[- ]to[- ]day\\b/i,
+        /(?:^|[\\n.!?])\\s*as a (?:staff|senior|principal|distinguished)?\\s*(?:backend |frontend |full[- ]?stack |software |platform |security |data )?(?:engineer|manager|architect|director)\\b/i,
+        /you(?:'| wi)ll\\s+(?:design|build|own|lead|architect|collaborate)/i,
+      ];
+      let best = null;
+      for (const pat of patterns) {{
+        const m = text.match(pat);
+        if (!m) continue;
+        if (best === null || m.index < best.index) best = m;
+      }}
+      if (!best) {{
+        const q = text.match(/(?:^|[\\n.!?])\\s*(?:(?:minimum |basic |preferred )?qualifications\\b|required skills\\b)/i);
+        if (q && q.index > 200) {{
+          const windowStart = Math.max(0, q.index - 1200);
+          const window = text.slice(windowStart, q.index);
+          const m = window.match(/(?:^|[\\n.!?])\\s*(?:define and drive|architect |mentor |partner with|embed |lead |build |design |own )/i);
+          if (m) return dropListingOrphanLead(truncateListingCopyAt(text.slice(windowStart + m.index, q.index), budget));
+        }}
+        return '';
+      }}
+      let chunk = text.slice(best.index);
+      const stop = chunk.slice(120).search(/(?:(?:^|[\\n.!?])\\s*(?:minimum |basic |preferred )?qualifications\\b|(?:^|[\\n.!?])\\s*required skills\\b|(?:^|[\\n.!?])\\s*requirements\\b(?!\\s*(?:,|and\\b|at\\b|into\\b|of\\b|associated\\b|for\\b))|\\b(?:benefits|compensation|what we offer|equal opportunity)\\b)/i);
+      if (stop >= 0) chunk = chunk.slice(0, 120 + stop);
+      return dropListingOrphanLead(truncateListingCopyAt(chunk, budget));
+    }}
+
+    function promoteListingDenseOtherToDuty(buckets) {{
+      if (buckets.duty.length) return;
+      const promoted = [];
+      const rest = [];
+      const action = /\\b(?:mentor|architect|design|build|lead|own|drive|partner with|define and|you(?:'| wi)ll|as a (?:staff|senior|principal))\\b/i;
+      for (const p of buckets.other) {{
+        if (listingCopyDensityScore(p) >= 4 || lcCountMatches(LC_TECH_SRC, p) || action.test(p)) {{
+          let chunk = tidyPlainDescription(p.replace(LC_LINKEDIN_APPLICANT, '')) || p;
+          const cut = bestListingInlineRoleCut(chunk) || chunk.match(/(?:as a (?:staff|senior|principal|distinguished)|define and drive|architect |mentor |you(?:'| wi)ll\\s+(?:design|build|own|lead))/i);
+          if (cut && (cut.index || 0) > 80) chunk = tidyPlainDescription(chunk.slice(cut.index)) || chunk;
+          promoted.push(chunk);
+        }} else rest.push(p);
+      }}
+      buckets.duty = promoted;
+      buckets.other = rest;
+    }}
+
+    function takeListingCopyBudget(paras, budget) {{
+      if (budget <= 0 || !paras.length) return '';
+      const out = [];
+      let used = 0;
+      for (const p of paras) {{
+        const piece = out.length ? ('\\n\\n' + p) : p;
+        if (used === 0 && p.length <= budget) {{ out.push(p); used = p.length; continue; }}
+        if (used + piece.length <= budget) {{ out.push(p); used += piece.length; continue; }}
+        const remain = budget - used - (out.length ? 2 : 0);
+        if (remain >= 120) {{
+          const trimmed = truncateListingCopyAt(p, remain).replace(/…\\s*$/, '').replace(/\\s+$/, '');
+          if (trimmed) out.push(trimmed + '\\n…');
+        }}
+        break;
+      }}
+      return tidyPlainDescription(out.join('\\n\\n'));
+    }}
+
+    function proposedListingCompactForAi(text) {{
+      const cleaned = stripListingCopyChrome(text);
+      if (!cleaned) return '';
+      const payLine = extractListingPayRangeLine(cleaned) || extractListingPayRangeLine(text);
+      let bodyIn = cleaned;
+      if (payLine) {{
+        bodyIn = tidyPlainDescription(bodyIn.replace(/Base pay range\\s*\\$[\\d,]+(?:\\.\\d+)?(?:\\/yr|\\/year)?\\s*-\\s*\\$[\\d,]+(?:\\.\\d+)?(?:\\/yr|\\/year)?\\s*/i, ''));
+      }}
+      const peeled = peelListingLeadingFluff(bodyIn);
+      const paras = listingCopyParagraphs(peeled);
+      const buckets = {{ duty: [], req: [], other: [], fluff: [] }};
+      for (const p of paras) {{
+        const kind = classifyListingCopyPara(p);
+        if (kind === 'duty') {{
+          const parts = splitListingEmbeddedReq(p);
+          if (parts[1]) {{ buckets.duty.push(parts[0]); buckets.req.push(parts[1]); }}
+          else buckets.duty.push(p);
+        }} else buckets[kind].push(p);
+      }}
+      promoteListingDenseOtherToDuty(buckets);
+      const reserve = payLine ? (payLine.length + 2) : 0;
+      const totalBudget = Math.max(400, LISTING_COPY_COMPACT_MAX_CHARS - reserve);
+      const dutyBudget = Math.floor(totalBudget * LISTING_COPY_DUTY_SHARE);
+      const reqBudget = totalBudget - dutyBudget;
+      const FALLBACK_RESERVE = Math.min(500, Math.max(220, Math.floor(totalBudget / 5)));
+      let dutyText = takeListingCopyBudget(buckets.duty, dutyBudget);
+      let reqText = takeListingCopyBudget(buckets.req, reqBudget);
+      if (buckets.duty.length && dutyText.length < buckets.duty.reduce((n, x) => n + x.length, 0)) {{
+        dutyText = takeListingCopyBudget(buckets.duty, dutyBudget + Math.max(0, reqBudget - reqText.length));
+      }}
+      if (buckets.req.length && reqText.length < buckets.req.reduce((n, x) => n + x.length, 0)) {{
+        reqText = takeListingCopyBudget(buckets.req, reqBudget + Math.max(0, dutyBudget - dutyText.length));
+      }}
+      const sourceForFallback = cleaned.length >= (peeled || '').length ? cleaned : (peeled || cleaned);
+      if (dutyText && reqText.length < 160) {{
+        const sourceHasReq = /\\d\\+?\\s+years?/i.test(cleaned) || LC_REQ_SECTION.test(cleaned) || /qualifications|required skills|your background might look/i.test(cleaned);
+        if (sourceHasReq || reqText.length === 0) {{
+          const remain = sourceHasReq ? FALLBACK_RESERVE : Math.max(180, Math.min(FALLBACK_RESERVE, totalBudget - dutyText.length));
+          if (dutyText.length + Math.max(reqText.length, remain) + 2 > totalBudget) {{
+            const dutyCap = Math.max(280, totalBudget - remain - 2);
+            if (dutyText.length > dutyCap) dutyText = truncateListingCopyAt(dutyText, dutyCap).replace(/…\\s*$/, '').replace(/\\s+$/, '');
+          }}
+          const fallback = extractListingReqFallback(sourceForFallback, remain);
+          if (fallback && !dutyText.includes(fallback.slice(0, 60))) reqText = fallback;
+        }}
+      }}
+      if (reqText && dutyText.length < 160) {{
+        const sourceHasDuty = LC_DUTY_MARK.test(cleaned) || LC_ROLE_ABOUT.test(cleaned) || /as a (?:staff|senior|principal|distinguished)|you(?:'| wi)ll\\s+(?:design|build|own|lead|architect)|\\b(?:mentor|architect platforms|define and drive|partner with)\\b/i.test(cleaned);
+        if (sourceHasDuty) {{
+          const remain = FALLBACK_RESERVE;
+          if (reqText.length + remain + 2 > totalBudget) {{
+            const reqCap = Math.max(280, totalBudget - remain - 2);
+            if (reqText.length > reqCap) reqText = truncateListingCopyAt(reqText, reqCap).replace(/…\\s*$/, '').replace(/\\s+$/, '');
+          }}
+          const fallback = extractListingDutyFallback(sourceForFallback, remain);
+          if (fallback && !reqText.includes(fallback.slice(0, 60))) dutyText = fallback;
+        }}
+      }}
+      let body = tidyPlainDescription([dutyText, reqText].filter(Boolean).join('\\n\\n'));
+      if (body.length < Math.max(500, totalBudget * 0.35)) {{
+        const scored = paras.filter((p) => classifyListingCopyPara(p) !== 'fluff').slice().sort((a, b) => listingCopyDensityScore(b) - listingCopyDensityScore(a));
+        const top = new Set(scored.slice(0, 12));
+        const ordered = paras.filter((p) => top.has(p));
+        const fill = takeListingCopyBudget(ordered.length ? ordered : scored, totalBudget);
+        if (fill.length > body.length) body = fill;
+      }}
+      if (!body && peeled) body = truncateListingCopyAt(peeled, totalBudget);
+      else if (!body && cleaned) body = truncateListingCopyAt(cleaned, totalBudget);
+      body = dropListingOrphanLead(truncateListingCopyAt(body, totalBudget));
+      if (payLine) body = tidyPlainDescription(payLine + (body ? ('\\n\\n' + body) : ''));
+      return truncateListingCopyAt(body, LISTING_COPY_COMPACT_MAX_CHARS);
+    }}
+
+    function compactListingDescriptionForAi(text) {{
+      return proposedListingCompactForAi(text);
     }}
 
     function htmlToPlainText(html) {{
@@ -42607,17 +43488,30 @@ def build_html(
 
     function listingCardDescriptionText(job) {{
       if (!job) return '';
+      // Prefer the longest usable stored/lazy JD for AI copy. Snapshot templates
+      // and live SPA shells (Eightfold/Dexcom) often look non-empty but are chrome.
+      const candidates = [];
+      const key = job.dataset.applyKey || '';
+      if (key) {{
+        const lazy = descriptionPlainTextLoaded(key);
+        if (lazy) candidates.push(lazy);
+      }}
       const snap = job.querySelector('template.job-listing-snapshot');
       if (snap?.innerHTML) {{
         const text = htmlToPlainText(snap.innerHTML);
-        if (text) return text;
+        if (text) candidates.push(text);
       }}
       const desc = job.querySelector('.job-description');
       if (desc && desc.dataset.descLoaded === '1') {{
-        const text = stripListingCopyChrome(desc.innerText || desc.textContent || '');
-        if (text) return text;
+        candidates.push(desc.innerText || desc.textContent || '');
       }}
-      return stripListingCopyChrome(descriptionPlainTextLoaded(job.dataset.applyKey || ''));
+      let best = '';
+      for (const raw of candidates) {{
+        const cleaned = stripListingCopyChrome(raw);
+        if (!listingCopyTextUsableForAi(cleaned)) continue;
+        if (cleaned.length > best.length) best = cleaned;
+      }}
+      return best;
     }}
 
     function listingCardCompanyName(job) {{
@@ -42661,7 +43555,9 @@ def build_html(
         await ensureLazyBoardDescriptions().catch(() => {{}});
         const blocks = [];
         let withDesc = 0;
-        for (const job of jobs) {{
+        for (let i = 0; i < jobs.length; i += 1) {{
+          const job = jobs[i];
+          const listingNum = i + 1;
           const meta = snapshotJobMeta(job);
           const company = listingCardCompanyName(job);
           const title = meta.title || 'Untitled role';
@@ -42677,11 +43573,14 @@ def build_html(
               desc = stripListingCopyChrome(await descriptionPlainText(key));
             }}
           }}
+          desc = compactListingDescriptionForAi(desc);
           if (desc) withDesc += 1;
           const url = job.querySelector('.job-title a')?.href || '';
           const metaLine = listingCardMetaLine(job);
           let block = '### BEGIN LISTING ###\\n';
-          block += '## ' + company + ' - ' + title;
+          // Stable 1..N index matching the hide-by-number control.
+          // Use [#N] — not "N." — so Markdown/Gemini will not restart ordered lists.
+          block += '## [#' + listingNum + '] ' + company + ' - ' + title;
           if (metaLine) block += '\\n' + metaLine;
           if (url) block += '\\n' + url;
           block += '\\n\\n' + (desc || '(No description available on the board for this listing.)');
@@ -42695,7 +43594,7 @@ def build_html(
           + '\\n\\n[END JOB LISTING BATCH]';
         await copyTextToClipboard(text);
         if (copyBtn) {{
-          const doneTitle = `Copied ${{jobs.length}} (${{withDesc}} with text)`;
+          const doneTitle = `Copied ${{jobs.length}} compact (${{withDesc}} with text)`;
           paintListingCopyButton(copyBtn, doneTitle);
           setTimeout(() => {{
             if (copyBtn.title === doneTitle) paintListingCopyButton(copyBtn);
@@ -42749,7 +43648,16 @@ def build_html(
         if (copyBtn && root.contains(copyBtn)) {{
           event.preventDefault();
           event.stopPropagation();
+          flashListingButtonPress(copyBtn);
           void copyVisibleListingsForAi();
+          return;
+        }}
+        const hideBtn = event.target.closest && event.target.closest('#listing-hide-by-number');
+        if (hideBtn && root.contains(hideBtn)) {{
+          event.preventDefault();
+          event.stopPropagation();
+          flashListingButtonPress(hideBtn);
+          void hideVisibleListingsByNumbers();
           return;
         }}
         const companyBtn = event.target.closest && event.target.closest('.company-listing-expand-btn');
@@ -42758,10 +43666,21 @@ def build_html(
         if (!btn || !root.contains(btn)) return;
         event.preventDefault();
         event.stopPropagation();
+        flashListingButtonPress(btn);
         const scope = companyBtn ? btn.closest('.company-group') : document.getElementById('job-listings-body');
         const jobs = shownBoardJobs(scope);
         const open = !jobs.some(listingIsExpanded);
         void setShownListingsExpanded(scope, open);
+      }});
+      root.addEventListener('keydown', (event) => {{
+        const input = event.target.closest && event.target.closest('#listing-hide-numbers');
+        if (!input || !root.contains(input)) return;
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        event.stopPropagation();
+        const hideBtn = document.getElementById('listing-hide-by-number');
+        flashListingButtonPress(hideBtn);
+        void hideVisibleListingsByNumbers();
       }});
     }}
 
@@ -42927,40 +43846,30 @@ def build_html(
         .length;
     }}
 
-    function entryCardIsRendered(entry) {{
-      // Index rows with no card (aggregator HTML overwritten by the company
-      // block) must not be counted. Before the payload loads, keep the index
-      // count so the line does not flash 0.
-      if (!lazyBoardPayloadFetchDone || !lazyBoardPayload || !entry?.k || !entry?.c) {{
-        return true;
-      }}
-      const board = lazyBoardPayload;
-      const chunks = [
-        board.companies?.[entry.c],
-        board.companiesApplied?.[entry.c],
-        board.companiesExcluded?.[entry.c],
-      ];
-      const key = String(entry.k);
-      const escaped = key.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-      return chunks.some(html =>
-        typeof html === 'string' && (html.includes(key) || html.includes(escaped))
-      );
-    }}
-
     function countVisibleBoardJobs() {{
-      // Same filters as the cards. Skip index rows that have no card to show.
-      return getJobBoardIndex().filter(entry =>
-        entryWouldBeVisible(entry, {{ ignoreCompanySelect: false }})
-        && entryCardIsRendered(entry)
-      ).length;
+      // Exact count of listing cards currently shown on the board (same set as
+      // Copy compact / hide-by-number). Do not use the lazy index here — that
+      // over-counts unmounted or DOM-hidden matches.
+      return shownBoardJobs().length;
     }}
 
     function countPoolBoardJobs() {{
-      // Same visibility as the cards, ignoring company checkboxes.
-      return getJobBoardIndex().filter(entry =>
-        entryWouldBeVisible(entry, {{ ignoreCompanySelect: true }})
-        && entryCardIsRendered(entry)
-      ).length;
+      // Mounted listing cards that match filters, ignoring company checkboxes.
+      // Stays aligned with what is actually on the board (not index-only rows).
+      const scope = document.getElementById('job-listings-body');
+      if (!scope) return 0;
+      return [...scope.querySelectorAll('.job')].filter(job => {{
+        if (isInAppliedSection(job) || job.closest('#excluded-panel')) return false;
+        if (!job.querySelector('.job-description-toggle')) return false;
+        if (job.classList.contains('hidden-applied')
+            || job.classList.contains('hidden-pass')
+            || job.classList.contains('hidden-layoff')) {{
+          return false;
+        }}
+        const group = job.closest('.company-group');
+        if (group?.classList.contains('hidden-layoff')) return false;
+        return jobWouldBeVisible(job, {{ ignoreCompanySelect: true }});
+      }}).length;
     }}
 
     async function updateStats() {{
@@ -44393,6 +45302,14 @@ def cmd_rebuild_snapshot(argv: list[str] | None = None) -> int:
         dedupe_jobs_across_companies(results, company_list)
         consolidate_nike_family_jobs(results, company_list)
         consolidate_cisco_family_jobs(results, company_list)
+    # Always collapse WWR/LinkedIn mirrors of the same ATS role when writing HTML.
+    # Snapshot from an older scrape still holds both until the next full run.
+    company_list = cfg.get("companies") or []
+    same_role_dupes = dedupe_same_role_across_sources(results, company_list, cfg=cfg)
+    if same_role_dupes:
+        print(
+            f"Same-role cross-source dedupe: removed {same_role_dupes} duplicate posting(s)"
+        )
     run_time = datetime.now(timezone.utc)
     # exclude_dropped is applied in memory for this HTML. Do not rewrite the
     # snapshot for that alone; the nightly scrape applies the exclude list itself.
@@ -45289,6 +46206,11 @@ def _run_board_scrape_phase4_body(
     cross_dupes = dedupe_jobs_across_companies(results, company_list)
     if cross_dupes and not args.quiet:
         print(f"Cross-company dedupe: removed {cross_dupes} duplicate posting(s)")
+    same_role_dupes = dedupe_same_role_across_sources(results, company_list, cfg=cfg)
+    if same_role_dupes and not args.quiet:
+        print(
+            f"Same-role cross-source dedupe: removed {same_role_dupes} duplicate posting(s)"
+        )
     nike_moved = consolidate_nike_family_jobs(results, company_list)
     if nike_moved and not args.quiet:
         print(f"Nike family: consolidated {nike_moved} Workday posting(s) under nike")
