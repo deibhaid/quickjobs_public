@@ -300,7 +300,7 @@ _HTTP_SEMAPHORE = threading.Semaphore(_http_concurrency_limit())
 _HTTP_CLOSE_HEADERS = {"Connection": "close"}
 
 MATCH_ORDER = ("strong", "good", "stretch")
-PIPELINE_STATUSES = ("saved", "applied", "screen", "rejected", "ghosted", "pass")
+PIPELINE_STATUSES = ("applied", "pass")
 PIPELINE_APPLIED_STATUSES = frozenset({"applied", "screen"})
 PIPELINE_TERMINAL = frozenset({"applied", "screen", "rejected", "ghosted", "pass"})
 PIPELINE_LABELS = {
@@ -39730,9 +39730,9 @@ def build_html(
       }}
       if (!lazyCompanyObserver) {{
         lazyCompanyObserver = new IntersectionObserver((entries) => {{
-          entries.forEach(entry => {{
-            if (entry.isIntersecting) mountLazyCompanyBlock(entry.target);
-          }});
+          const mounts = entries.filter(entry => entry.isIntersecting)
+            .map(entry => mountLazyCompanyBlock(entry.target));
+          if (mounts.length) void Promise.all(mounts).then(() => updateStats());
         }}, {{ rootMargin: '240px 0px', threshold: 0.01 }});
       }}
       (root || document).querySelectorAll('.company-group-lazy[data-lazy-loaded="0"]').forEach(el => {{
@@ -42315,15 +42315,16 @@ def build_html(
         if (!job) return;
         const cid = job.dataset.company || '';
         const filterKey = job.dataset.companyFilter || '';
+        // Filter key first: aggregator cards (LinkedIn) belong in the employer group.
         let group = null;
-        if (cid) {{
-          group = listingsBody.querySelector(
-            `:scope > .company-group[data-company="${{cssEscape(cid)}}"]:not([data-pass-group="true"])`
-          );
-        }}
-        if (!group && filterKey) {{
+        if (filterKey) {{
           group = listingsBody.querySelector(
             `:scope > .company-group[data-company-filter="${{cssEscapeFilterKey(filterKey)}}"]:not([data-pass-group="true"])`
+          );
+        }}
+        if (!group && cid) {{
+          group = listingsBody.querySelector(
+            `:scope > .company-group[data-company="${{cssEscape(cid)}}"]:not([data-pass-group="true"])`
           );
         }}
         if (group) group.appendChild(node);
@@ -42639,8 +42640,7 @@ def build_html(
       if (!job || isInAppliedSection(job) || job.closest('#excluded-panel')) return false;
       if (!jobIsDomVisible(job)) return false;
       const group = job.closest('.company-group');
-      if (group && (group.classList.contains('hidden-company') || group.classList.contains('hidden-empty'))) return false;
-      return Boolean(job.querySelector('.job-description-toggle'));
+      return !(group && (group.classList.contains('hidden-company') || group.classList.contains('hidden-empty')));
     }}
 
     function shownBoardJobs(root) {{
@@ -43860,7 +43860,6 @@ def build_html(
       if (!scope) return 0;
       return [...scope.querySelectorAll('.job')].filter(job => {{
         if (isInAppliedSection(job) || job.closest('#excluded-panel')) return false;
-        if (!job.querySelector('.job-description-toggle')) return false;
         if (job.classList.contains('hidden-applied')
             || job.classList.contains('hidden-pass')
             || job.classList.contains('hidden-layoff')) {{
@@ -44191,14 +44190,15 @@ def build_html(
           companySortAsc = false;
         }}
         refreshCompanySortButtons();
-        void applyCompanyGroupSort().then(() => {{
+        void applyCompanyGroupSort().then(async () => {{
           if (!companySortUsesFlatList()) {{
             refreshLazyShellVisibility();
-            mountEligibleLazyShells();
+            await mountVisibleListingShells();
             observeLazyCompanyGroups(document.getElementById('job-listings-body'));
           }}
           refreshMatchGroupVisibility();
           refreshSectionVisibility();
+          void updateStats();
           schedulePersistBoardUi();
         }});
       }});

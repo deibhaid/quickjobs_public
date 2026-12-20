@@ -77,8 +77,27 @@ class ListingExpandCopyTests(unittest.TestCase):
             "async function updateStats()", 1
         )[0]
         self.assertIn("jobWouldBeVisible(job, {{ ignoreCompanySelect: true }})", pool_fn)
+        # Cards without a description button are still shown listings.
+        shown_fn = SRC.split("function jobListingIsShown(job)", 1)[1].split(
+            "function shownBoardJobs(", 1
+        )[0]
+        for fn in (shown_fn, pool_fn):
+            self.assertNotIn("job-description-toggle", fn)
         self.assertNotIn("getJobBoardIndex()", pool_fn)
         self.assertNotIn("entryCardIsRendered", SRC)
+
+    def test_stats_refresh_after_sort_and_lazy_mount(self) -> None:
+        sort_handler = SRC.split("const sortKey = btn.dataset.companySort", 1)[1][:900]
+        self.assertIn("await mountVisibleListingShells();", sort_handler)
+        self.assertIn("void updateStats();", sort_handler)
+        observer = SRC.split("lazyCompanyObserver = new IntersectionObserver", 1)[1][:400]
+        self.assertIn("Promise.all(mounts).then(() => updateStats())", observer)
+
+    def test_restore_groups_prefers_employer_filter_key(self) -> None:
+        fn = SRC.split("function restoreJobsToCompanyGroups(listingsBody)", 1)[1].split(
+            "async function restoreCompanyGroupLayout", 1
+        )[0]
+        self.assertLess(fn.index("data-company-filter="), fn.index('data-company="'))
 
     def test_hide_by_copy_number_control(self) -> None:
         self.assertIn("listing-hide-by-number", SRC)
